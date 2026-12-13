@@ -145,7 +145,7 @@ def bootstrap(db, demo=False):
 
 
 def get_profile(db, user, profile_id):
-    profile = one(db, "SELECT * FROM profiles WHERE id=? AND owner=?", profile_id, user["id"])
+    profile = one(db, "SELECT * FROM profiles WHERE id=? AND owner=? AND name<>''", profile_id, user["id"])
     if not profile:
         raise Invalid("Анкета не найдена.", 404)
     return profile
@@ -177,6 +177,18 @@ def save_profile(db, user, data):
                             (user["id"], *params, legacy))
         profile_id = cursor.lastrowid
     return {"id": profile_id}
+
+
+def delete_profile(db, user, data):
+    profile_id = integer(data, "id")
+    get_profile(db, user, profile_id)
+    db.execute("""UPDATE requests SET status='withdrawn' WHERE
+                  (sender_profile=? OR receiver_profile=?) AND status IN ('pending','accepted')""",
+               (profile_id, profile_id))
+    # Keep the identifier for both sides' request history and remove the profile contents.
+    db.execute("""UPDATE profiles SET name='',group_name='',skills='',role='',direction='',photo='',contact='',
+                  visible=0,dating=0,legacy=NULL WHERE id=?""", (profile_id,))
+    return {"message": "Анкета удалена."}
 
 
 def catalog_item(db, data, kind):
@@ -431,23 +443,37 @@ def respond(db, user, data):
     db.execute("UPDATE requests SET status=? WHERE id=?", (decision, request["id"]))
 
 
+def requests_for(db, uid):
+    return rows(db, """SELECT r.id,r.status,r.mode,r.sender,r.team,
+       COALESCE(NULLIF(CASE WHEN r.sender=? THEN receiver.name ELSE sender.name END,''), 'Удалённая анкета') AS peer,
+       CASE WHEN r.status='accepted' AND sender.visible AND receiver.visible
+         AND (r.mode<>'dating' OR (sender.dating AND receiver.dating))
+         THEN CASE WHEN r.sender=? THEN receiver.contact ELSE sender.contact END ELSE '' END AS contact
+       FROM requests r JOIN profiles sender ON sender.id=r.sender_profile
+       JOIN profiles receiver ON receiver.id=r.receiver_profile
+       WHERE (r.sender=? OR r.receiver=?) AND NOT EXISTS (
+         SELECT 1 FROM hidden_requests h WHERE h.request_id=r.id AND h.user_id=?
+       ) ORDER BY r.id DESC""", uid, uid, uid, uid, uid)
+
+
+def clear_requests(db, user, data):
+    uid = user["id"]
+    db.execute("""INSERT OR IGNORE INTO hidden_requests(user_id,request_id)
+                  SELECT ?,id FROM requests WHERE (sender=? OR receiver=?)
+                  AND status IN ('withdrawn','declined')""", (uid, uid, uid))
+    return {"message": "История завершённых запросов очищена."}
+
+
 def state(db, user):
     if not user:
         return {"user": None}
     uid = user["id"]
     result = {"user": user if user["role"] == "admin" else {"id": uid, "role": "student"}}
     result["catalog"] = catalog(db)
-    result["profiles"] = rows(db, "SELECT * FROM profiles WHERE owner=? ORDER BY id", uid)
+    result["profiles"] = rows(db, "SELECT * FROM profiles WHERE owner=? AND name<>'' ORDER BY id", uid)
     result["directory"] = rows(db, """SELECT id,name,skills,role,direction,photo,dating,owner
                                   FROM profiles WHERE visible=1 AND owner<>? ORDER BY name,id""", uid)
-    result["requests"] = rows(db, """SELECT r.id,r.status,r.mode,r.sender,r.team,
-       CASE WHEN r.sender=? THEN receiver.name ELSE sender.name END AS peer,
-       CASE WHEN r.status='accepted' AND sender.visible AND receiver.visible
-         AND (r.mode<>'dating' OR (sender.dating AND receiver.dating))
-         THEN CASE WHEN r.sender=? THEN receiver.contact ELSE sender.contact END ELSE '' END AS contact
-       FROM requests r JOIN profiles sender ON sender.id=r.sender_profile
-       JOIN profiles receiver ON receiver.id=r.receiver_profile
-       WHERE r.sender=? OR r.receiver=? ORDER BY r.id DESC""", uid, uid, uid, uid)
+    result["requests"] = requests_for(db, uid)
     result["teams"] = rows(db, """SELECT t.*,COUNT(m.user_id) members,
        MAX(CASE WHEN m.user_id=? THEN 1 ELSE 0 END) joined,
        (SELECT MIN(p.id) FROM profiles p WHERE p.owner=t.owner AND p.visible=1) owner_profile
@@ -485,7 +511,8 @@ def state(db, user):
 
 
 STUDENT_ACTIONS = {
-    "profile": save_profile, "enroll": enroll, "plan": save_plan, "checkin": checkin, "submit": submit,
+    "profile": save_profile, "delete-profile": delete_profile, "clear-requests": clear_requests,
+    "enroll": enroll, "plan": save_plan, "checkin": checkin, "submit": submit,
     "team": create_team, "request": request_contact, "respond": respond, "visit-history": visit_history,
 }
 ADMIN_ACTIONS = {
@@ -555,6 +582,13 @@ class Handler(BaseHTTPRequestHandler):
                 with database(self.server.path) as db:
                     result = catalog(db)
                 self.reply({"activities": result})
+            elif path == "/api/requests":
+                with database(self.server.path) as db:
+                    user = self.session_user(db)
+                    if not user:
+                        raise Invalid("Перезагрузи страницу, чтобы восстановить доступ.", 401)
+                    result = requests_for(db, user["id"])
+                self.reply({"requests": result})
             elif path in self.server.assets:
                 body, kind = self.server.assets[path]
                 self.reply(body, kind=kind)

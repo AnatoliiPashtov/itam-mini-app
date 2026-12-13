@@ -63,3 +63,7 @@ CREATE TABLE IF NOT EXISTS requests(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS request_once
 ON requests(sender,receiver,mode,COALESCE(team,0)) WHERE status IN ('pending','accepted');
+CREATE TABLE IF NOT EXISTS hidden_requests(
+  user_id INTEGER NOT NULL REFERENCES users(id), request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+  PRIMARY KEY(user_id,request_id)
+);

@@ -54,9 +54,11 @@ POST-операции передают JSON. Ошибка возвращаетс
 |---|---|---|
 | GET `/api/state` | Версия сеансов `session_mode`, записи текущего сеанса, опубликованные анкеты, команды, учебные данные; для организатора отдельный блок | Любой, данные выдаются после открытия сеанса |
 | GET `/api/catalog` | Курсы и мероприятия, добавленные организатором | Любой |
+| GET `/api/requests` | Входящие и исходящие запросы текущего сеанса | Участник |
 | POST `/api/guest` | `{}`, создать или продолжить студенческий сеанс | Студент без пароля |
 | POST `/api/login`, `/api/logout` | `login`, `password` для входа организатора; `{}` для выхода | Организатор |
 | POST `/api/profile` | `id?`, `name`, `group_name`, `skills`, `role`, `direction`, `photo`, `contact`, `visible`, `dating`, `legacy?` | Владелец |
+| POST `/api/delete-profile`, `/api/clear-requests` | `id` анкеты; `{}` для очистки завершённых запросов из личного списка | Владелец |
 | POST `/api/enroll`, `/api/plan` | `course` или `event` и `saved` | Вошедший участник |
 | POST `/api/checkin` | `lesson`, `value` | Записанный на курс |
 | POST `/api/visit-history` | `hidden` — скрыть текущие записи (`true`) или вернуть их (`false`) | Владелец истории |

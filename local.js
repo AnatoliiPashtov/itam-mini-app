@@ -45,6 +45,7 @@
   let statusTimer;
   let loadEpoch = 0;
   let guestPending;
+  let requestsPending = false;
 
   async function api(action, body) {
     const response = await fetch("/api/" + action, body === undefined ? {} : {
@@ -161,7 +162,8 @@
     const value = (name) => 'value="' + esc(current?.[name]) + '"';
     mount.innerHTML = box("Мои анкеты", (list ? '<ul class="itam-list">' + list + '</ul>' :
       "<p>Здесь появятся сохранённые анкеты.</p>") + '<div class="itam-actions">' +
-      button("Новая анкета", "profile") + button("Посещения и сертификаты", "studies") + "</div>") +
+      button("Новая анкета", "profile") + button("Мои запросы", "inbox") +
+      button("Посещения и сертификаты", "studies") + "</div>") +
       box(current ? "Редактировать анкету" : "Создать анкету", form("profile",
         hidden("id", current?.id ?? "") + input("Имя или псевдоним", "name", 'required maxlength="100" ' + value("name")) +
         input("Номер группы", "group_name", 'maxlength="32" ' + value("group_name")) +
@@ -173,7 +175,8 @@
         input("Контакт для проекта", "contact", 'maxlength="80" ' + value("contact")) +
         '<p class="muted">В каталоге видны имя, фото, навыки, роль и направление. Номер группы остаётся у тебя. Контакт открывается после принятия запроса.</p>' +
         checkbox("Показывать анкету другим участникам", "visible", current?.visible) +
-        checkbox("Участвовать в знакомствах по интересам", "dating", current?.dating), "Сохранить анкету")) +
+        checkbox("Участвовать в знакомствах по интересам", "dating", current?.dating), "Сохранить анкету") +
+        (current ? button("Удалить анкету", "delete-profile", current.id) : "")) +
       box("Перенос анкет", '<p>Импортированные анкеты остаются скрытыми, пока ты сам их не опубликуешь.</p>' +
         (profiles.length ? button("Импортировать анкеты из этого браузера", "import-local") : "") +
         form("import-file", input("Файл старых анкет (JSON)", "file", 'required type="file" accept=".json,application/json"'), "Импортировать файл"));
@@ -218,25 +221,70 @@
     }
     const query = mount.querySelector("#shared-search")?.value || "";
     const match = mount.querySelector("#shared-role")?.value || "";
-    mount.innerHTML = box(directoryMode === "dating" ? "Знакомства по интересам" : "Анкеты участников",
+    const inbox = $("request-inbox");
+    mount.innerHTML = box("Мои запросы", '<div id="request-inbox" aria-live="polite"></div>') +
+      box(directoryMode === "dating" ? "Знакомства по интересам" : "Анкеты участников",
       '<div class="itam-actions">' + button("Напарники", "mode", "contact") + button("Знакомства по интересам", "mode", "dating") +
       button("Обновить список", "refresh") +
       (directoryMode === "dating" ? button("Предложить участника", "suggest-peer") : "") +
       '</div><div class="itam-form">' + input("Имя или навык", "skill", 'id="shared-search" value="' + esc(query) + '"') +
       input("Роль", "role", 'id="shared-role" value="' + esc(match) + '"') +
-      '</div><div id="shared-results"></div>') +
-      box("Мои запросы", data.requests.map((request) => {
-        const incoming = data.user.id !== request.sender;
-        const waiting = request.status === "pending";
-        const decision = (value, label) => button(label, "respond", request.id + ":" + value);
-        return '<details><summary>' + esc(request.peer) + ' · ' + requestStatus[request.status] + '</summary>' +
-          '<p>' + requestLabels[request.mode] + ' · ' + (incoming ? "Входящий" : "Исходящий") + '</p>' +
-          (request.contact ? '<p>Контакт: ' + esc(request.contact) + '</p>' : '') + '<div class="itam-actions">' +
-          (incoming && waiting ? decision("accepted", "Принять") + decision("declined", "Отклонить") : "") +
-          (request.status === "accepted" || (!incoming && waiting) ? decision("withdrawn", "Закрыть запрос") : "") +
-          '</div></details>';
-      }).join("") || "<p>Запросов пока нет.</p>");
+      '</div><div id="shared-results"></div>');
+    if (inbox) $("request-inbox").replaceWith(inbox);
+    drawRequests();
     drawDirectoryResults();
+  }
+
+  function drawRequests() {
+    const mount = $("request-inbox");
+    if (!mount || !data.user) return;
+    const opened = new Set([...mount.querySelectorAll("details[open]")].map((item) => item.id));
+    const active = data.requests.filter(({ status }) => status === "pending" || status === "accepted");
+    const incoming = active.filter(({ sender }) => sender !== data.user.id);
+    const outgoing = active.filter(({ sender }) => sender === data.user.id);
+    const history = data.requests.filter(({ status }) => status === "withdrawn" || status === "declined");
+    const card = (request) => {
+      const received = request.sender !== data.user.id;
+      const waiting = request.status === "pending";
+      const id = "contact-request-" + request.id;
+      const decision = (value, label) => button(label, "respond", request.id + ":" + value);
+      return '<details id="' + id + '"' + (opened.has(id) ? " open" : "") + '><summary>' +
+        esc(request.peer) + ' · ' + requestStatus[request.status] + '</summary><p>' + requestLabels[request.mode] +
+        ' · ' + (received ? "Входящий" : "Исходящий") + '</p>' +
+        (request.contact ? '<p>Контакт: ' + esc(request.contact) + '</p>' : '') +
+        '<div class="itam-actions">' +
+        (received && waiting ? decision("accepted", "Принять") + decision("declined", "Отклонить") : "") +
+        (request.status === "accepted" || (!received && waiting) ? decision("withdrawn", "Закрыть запрос") : "") +
+        '</div></details>';
+    };
+    mount.innerHTML = '<h3>Входящие</h3>' + (incoming.map(card).join("") || '<p>Входящих запросов пока нет.</p>') +
+      '<h3>Исходящие</h3>' + (outgoing.map(card).join("") || '<p>Исходящих запросов пока нет.</p>') +
+      (history.length ? '<details id="request-history"' + (opened.has("request-history") ? " open" : "") +
+        '><summary>История завершённых запросов · ' + history.length + '</summary>' +
+        history.map(card).join("") + button("Очистить историю", "clear-requests") + '</details>' : "");
+  }
+
+  async function syncRequests() {
+    if (requestsPending || !data.user || $("team").hidden || document.hidden) return;
+    requestsPending = true;
+    const user = data.user.id;
+    const version = loadEpoch;
+    try {
+      const { requests } = await api("requests");
+      if (data.user?.id === user && version === loadEpoch &&
+          JSON.stringify(requests) !== JSON.stringify(data.requests)) {
+        data.requests = requests;
+        drawRequests();
+      }
+    } finally {
+      requestsPending = false;
+    }
+  }
+
+  function refreshRequests() {
+    syncRequests().catch(() => {
+      // The manual refresh button is available when the server is temporarily unreachable.
+    });
   }
 
   function drawDirectoryResults() {
@@ -435,7 +483,10 @@
 
   function nav(id) {
     if (id !== "organizer") stopCode();
-    if (id === "team") drawDirectory();
+    if (id === "team") {
+      drawDirectory();
+      refresh().catch((error) => notice(error.message, true));
+    }
     if (id === "catalog" || id === "extras") {
       api("catalog").then(({ activities }) => {
         mergeCatalog(activities);
@@ -464,6 +515,9 @@
   for (const element of $("deadlines").children) element.hidden = !["H1", "DIV"].includes(element.tagName);
   for (const id of ["account-open", "local-studies", "community-activities"]) $(id).hidden = false;
   $("account-open").addEventListener("click", () => openPage("account"));
+  window.addEventListener("focus", refreshRequests);
+  document.addEventListener("visibilitychange", refreshRequests);
+  setInterval(refreshRequests, 3000);
 
   document.addEventListener("input", (event) => {
     if (["shared-search", "shared-role"].includes(event.target.id)) drawDirectoryResults();
@@ -525,7 +579,7 @@
         for (const key of ["starts", "due"]) {
           if (key in values) values[key] = Math.floor(new Date(values[key]).getTime() / 1000);
         }
-        await perform(action, values);
+        await perform(action, values, action === "request" ? "Запрос отправлен. Он в разделе «Исходящие»." : undefined);
       }
     } catch (error) {
       notice(error.message, true);
@@ -558,6 +612,17 @@
         case "profile":
           editProfile = value ? Number(value) : null;
           drawProfiles();
+          break;
+        case "inbox":
+          openPage("team");
+          break;
+        case "delete-profile":
+          if (!window.confirm("Удалить анкету и закрыть её активные запросы?")) break;
+          editProfile = null;
+          await perform("delete-profile", { id: Number(value) });
+          break;
+        case "clear-requests":
+          await perform("clear-requests", {});
           break;
         case "import-local": await importProfiles(profiles); break;
         case "dating":

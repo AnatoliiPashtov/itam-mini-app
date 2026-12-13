@@ -84,6 +84,31 @@ class StudyAndCommunityTests(unittest.TestCase):
         server.respond(self.db, self.peer, {"id": 2, "decision": "accepted"})
         self.assertEqual(server.state(self.db, self.student)["teams"][0]["members"], 2)
 
+    def test_request_history_is_personal_and_profile_deletion_closes_requests(self):
+        source = self.profile(self.student, "Моя анкета", "@my_contact")
+        target = self.profile(self.peer, "Напарник", "@peer_contact")
+        details = {"sender_profile": source, "receiver_profile": target, "mode": "contact"}
+        server.request_contact(self.db, self.student, details)
+        incoming = server.requests_for(self.db, self.peer["id"])
+        self.assertEqual(incoming[0]["sender"], self.student["id"])
+        self.assertEqual(incoming[0]["status"], "pending")
+        server.clear_requests(self.db, self.peer, {})
+        self.assertEqual(server.requests_for(self.db, self.peer["id"]), incoming)
+
+        server.respond(self.db, self.peer, {"id": incoming[0]["id"], "decision": "declined"})
+        server.clear_requests(self.db, self.peer, {})
+        self.assertEqual(server.requests_for(self.db, self.peer["id"]), [])
+        self.assertEqual(server.requests_for(self.db, self.student["id"])[0]["status"], "declined")
+
+        server.request_contact(self.db, self.student, details)
+        with self.assertRaises(server.Invalid):
+            server.delete_profile(self.db, self.peer, {"id": source})
+        server.delete_profile(self.db, self.student, {"id": source})
+        self.assertEqual(server.state(self.db, self.student)["profiles"], [])
+        self.assertEqual(server.state(self.db, self.peer)["directory"], [])
+        closed = server.requests_for(self.db, self.peer["id"])[0]
+        self.assertEqual((closed["peer"], closed["status"], closed["contact"]), ("Удалённая анкета", "withdrawn", ""))
+
     def test_legacy_import_preserves_multiple_owned_profiles(self):
         import_data = {"legacy": "old-id", "name": "Старая анкета", "direction": ""}
         first = server.save_profile(self.db, self.student, import_data)
