@@ -1,0 +1,571 @@
+"""Local ITAM HTTP API and SQLite storage."""
+import argparse
+import base64
+import getpass
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import qrcode
+from qrcode.image.svg import SvgPathImage
+
+ROOT = Path(__file__).resolve().parent
+COURSES = ("python", "game-art", "analytics", "sql", "web", "ui")
+EVENTS = ("agents", "hackathon")
+DIRECTIONS = ("Программирование", "Аналитика", "Дизайн")
+PERIOD = 20
+COOKIE = "itam_session"
+SESSION_LIFE = 7 * 86400
+REVIEW_STATES = ("На проверке", "Принято", "Требует исправления")
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/local.js": ("local.js", "text/javascript; charset=utf-8"),
+    "/local.css": ("local.css", "text/css; charset=utf-8"),
+}
+
+
+class Invalid(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def now():
+    return int(time.time())
+
+
+def text(data, key, size=120, required=True):
+    value = data.get(key, "")
+    if not isinstance(value, str) or len(value) > size or (required and not value.strip()):
+        raise Invalid(f"Проверь поле «{key}» (до {size} символов).")
+    return value.strip()
+
+
+def integer(data, key, minimum=1, maximum=2**53):
+    value = data.get(key)
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise Invalid(f"Проверь поле «{key}».")
+    return value
+
+
+def choice(data, key, options):
+    value = data.get(key)
+    if value not in options:
+        raise Invalid(f"Выбери значение для «{key}».")
+    return value
+
+
+def flag(data, key):
+    return int(data.get(key) is True)
+
+
+def rows(db, sql, *params):
+    return [dict(row) for row in db.execute(sql, params)]
+
+
+def one(db, sql, *params):
+    row = db.execute(sql, params).fetchone()
+    return dict(row) if row else None
+
+
+@contextmanager
+def database(path):
+    db = sqlite3.connect(path, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+def password_hash(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 600_000)
+    return salt + ":" + digest.hex()
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def add_user(db, login, password, role):
+    if not re.fullmatch(r"[a-z0-9_]{3,30}", login):
+        raise Invalid("Логин: 3–30 латинских букв, цифр или знаков подчёркивания.")
+    if not 8 <= len(password) <= 128:
+        raise Invalid("Пароль должен содержать 8–128 символов.")
+    if one(db, "SELECT id FROM users WHERE login=?", login):
+        raise Invalid("Такой логин уже есть.", 409)
+    cursor = db.execute("INSERT INTO users(login,password,role) VALUES(?,?,?)",
+                        (login, password_hash(password), role))
+    return {"id": cursor.lastrowid, "login": login, "role": role}
+
+
+def bootstrap(db, demo=False):
+    db.execute("PRAGMA journal_mode = WAL")
+    db.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+    db.execute("INSERT OR IGNORE INTO settings VALUES('checkin_secret',?)", (secrets.token_hex(32),))
+    if not demo or one(db, "SELECT value FROM settings WHERE key='seeded'"):
+        return
+    if one(db, "SELECT id FROM users LIMIT 1"):
+        raise Invalid("Используй отдельную пустую базу для --demo.")
+    for login, password, role in (
+        ("demo_admin", "ITAM-demo-admin", "admin"), ("demo_student", "ITAM-demo-student", "student"),
+        ("demo_peer", "ITAM-demo-peer", "student"),
+    ):
+        add_user(db, login, password, role)
+    db.execute("INSERT INTO settings VALUES('seeded','1')")
+    db.execute("INSERT INTO lessons(course,title,starts) VALUES('python','Практика по циклам',?)", (now(),))
+    db.execute("INSERT INTO tasks(course,title,instructions,due) VALUES('python','Практика по циклам',?,?)",
+               ("Опиши решение или приложи ссылку на учебный проект.", now() + 86400))
+    db.execute("INSERT INTO goals VALUES('python',1,1)")
+
+
+def get_profile(db, user, profile_id):
+    profile = one(db, "SELECT * FROM profiles WHERE id=? AND owner=?", profile_id, user["id"])
+    if not profile:
+        raise Invalid("Анкета не найдена.", 404)
+    return profile
+
+
+def save_profile(db, user, data):
+    profile_id = data.get("id")
+    legacy = text(data, "legacy", 80, False) or None
+    if profile_id is None and legacy:
+        existing = one(db, "SELECT id FROM profiles WHERE owner=? AND legacy=?", user["id"], legacy)
+        if existing:
+            return existing
+    photo = text(data, "photo", 350000, False)
+    if photo and not re.fullmatch(r"data:image/jpeg;base64,[a-zA-Z0-9+/=]+", photo):
+        raise Invalid("Фото должно быть JPEG.")
+    visible = flag(data, "visible")
+    params = (
+        text(data, "name", 100), text(data, "group_name", 32, False), text(data, "skills", 300, False),
+        text(data, "role", 60, False), choice(data, "direction", ("", *DIRECTIONS)), photo,
+        text(data, "contact", 80, False), visible, visible and flag(data, "dating"),
+    )
+    if profile_id is not None:
+        get_profile(db, user, integer(data, "id"))
+        db.execute("""UPDATE profiles SET name=?,group_name=?,skills=?,role=?,direction=?,photo=?,contact=?,
+                      visible=?,dating=? WHERE id=?""", (*params, profile_id))
+    else:
+        cursor = db.execute("""INSERT INTO profiles(owner,name,group_name,skills,role,direction,photo,contact,
+                             visible,dating,legacy) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                            (user["id"], *params, legacy))
+        profile_id = cursor.lastrowid
+    return {"id": profile_id}
+
+
+def enroll(db, user, data):
+    db.execute("INSERT OR IGNORE INTO enrollments VALUES(?,?)",
+               (user["id"], choice(data, "course", COURSES)))
+
+
+def save_plan(db, user, data):
+    event = choice(data, "event", EVENTS)
+    if flag(data, "saved"):
+        db.execute("INSERT OR IGNORE INTO plans VALUES(?,?)", (user["id"], event))
+    else:
+        db.execute("DELETE FROM plans WHERE user_id=? AND event=?", (user["id"], event))
+
+
+def require_enrollment(db, uid, course):
+    if not one(db, "SELECT 1 FROM enrollments WHERE user_id=? AND course=?", uid, course):
+        raise Invalid("Сначала запишись на курс.", 403)
+
+
+def credentials(db, lesson_id, bucket):
+    secret = bytes.fromhex(one(db, "SELECT value FROM settings WHERE key='checkin_secret'")["value"])
+    code_hash = hmac.new(secret, f"code:{lesson_id}:{bucket}".encode(), hashlib.sha256).hexdigest()
+    qr_hash = hmac.new(secret, f"qr:{lesson_id}:{bucket}".encode(), hashlib.sha256).hexdigest()
+    # Alternating parity guarantees that adjacent windows never display the same code.
+    code = str(2 * (int(code_hash, 16) % 500_000) + bucket % 2).zfill(6)
+    return code, f"ITAM:{lesson_id}:{bucket}:{qr_hash}"
+
+
+def lesson_by_id(db, data):
+    lesson = one(db, "SELECT * FROM lessons WHERE id=?", integer(data, "lesson"))
+    if not lesson:
+        raise Invalid("Занятие не найдено.", 404)
+    return lesson
+
+
+def issue_code(db, user, data):
+    lesson = lesson_by_id(db, data)
+    if not lesson["checkin_open"]:
+        raise Invalid("Сначала открой чекин.")
+    instant = now()
+    bucket = instant // PERIOD
+    code, qr = credentials(db, lesson["id"], bucket)
+    image = qrcode.make(qr, image_factory=SvgPathImage, box_size=6).to_string()
+    return {"code": code, "expires": (bucket + 1) * PERIOD,
+            "qr": "data:image/svg+xml;base64," + base64.b64encode(image).decode()}
+
+
+def checkin(db, user, data):
+    lesson = lesson_by_id(db, data)
+    uid = user["id"]
+    require_enrollment(db, uid, lesson["course"])
+    if one(db, "SELECT 1 FROM visits WHERE user_id=? AND lesson=?", uid, lesson["id"]):
+        return {"message": "Посещение уже подтверждено."}
+    if not lesson["checkin_open"]:
+        raise Invalid("Чекин закрыт.")
+    value = text(data, "value", 200)
+    if not value.isascii():
+        raise Invalid("Введи шесть цифр или отсканируй QR занятия.")
+    code, qr = credentials(db, lesson["id"], now() // PERIOD)
+    if hmac.compare_digest(value, code):
+        method = "code"
+    elif hmac.compare_digest(value, qr):
+        method = "qr"
+    else:
+        raise Invalid("Код неверный или устарел. Возьми новый код у организатора.")
+    db.execute("INSERT OR IGNORE INTO visits VALUES(?,?,?,?)", (uid, lesson["id"], method, now()))
+    return {"message": "Посещение подтверждено."}
+
+
+def add_lesson(db, user, data):
+    db.execute("INSERT INTO lessons(course,title,starts) VALUES(?,?,?)",
+               (choice(data, "course", COURSES), text(data, "title"), integer(data, "starts")))
+
+
+def toggle_lesson(db, user, data):
+    lesson = lesson_by_id(db, data)
+    db.execute("UPDATE lessons SET checkin_open=? WHERE id=?", (flag(data, "open"), lesson["id"]))
+
+
+def mark_visit(db, user, data):
+    lesson = lesson_by_id(db, data)
+    student = integer(data, "student")
+    require_enrollment(db, student, lesson["course"])
+    db.execute("INSERT OR IGNORE INTO visits VALUES(?,?,?,?)", (student, lesson["id"], "admin", now()))
+
+
+def add_task(db, user, data):
+    db.execute("INSERT INTO tasks(course,title,instructions,due) VALUES(?,?,?,?)",
+               (choice(data, "course", COURSES), text(data, "title"), text(data, "instructions", 2000),
+                integer(data, "due")))
+
+
+def task_by_id(db, data):
+    task = one(db, "SELECT * FROM tasks WHERE id=?", integer(data, "task"))
+    if not task:
+        raise Invalid("Задание не найдено.", 404)
+    return task
+
+
+def submit(db, user, data):
+    task = task_by_id(db, data)
+    uid = user["id"]
+    require_enrollment(db, uid, task["course"])
+    existing = one(db, "SELECT status FROM submissions WHERE task=? AND user_id=?", task["id"], uid)
+    if existing and existing["status"] in ("Принято", "На проверке"):
+        raise Invalid("Работа уже на проверке или принята.", 409)
+    db.execute("""INSERT INTO submissions VALUES(?,?,?,?,?,?)
+                ON CONFLICT(task,user_id) DO UPDATE SET answer=excluded.answer,status=excluded.status,
+                feedback='',submitted=excluded.submitted""",
+               (task["id"], uid, text(data, "answer", 5000), "На проверке", "", now()))
+
+
+def review(db, user, data):
+    task = task_by_id(db, data)
+    student = integer(data, "student")
+    result = db.execute("UPDATE submissions SET status=?,feedback=? WHERE task=? AND user_id=?",
+                        (choice(data, "status", REVIEW_STATES), text(data, "feedback", 2000, False),
+                         task["id"], student))
+    if not result.rowcount:
+        raise Invalid("Работа не найдена.", 404)
+
+
+def set_goal(db, user, data):
+    db.execute("INSERT OR REPLACE INTO goals VALUES(?,?,?)",
+               (choice(data, "course", COURSES), integer(data, "visits", 0, 100),
+                integer(data, "tasks", 0, 100)))
+
+
+def create_team(db, user, data):
+    event = choice(data, "event", ("hackathon",))
+    if one(db, "SELECT 1 FROM teams WHERE event=? AND owner=?", event, user["id"]):
+        raise Invalid("У тебя уже есть команда для этого хакатона.", 409)
+    uid = user["id"]
+    cursor = db.execute("INSERT INTO teams(event,owner,title,looking_for) VALUES(?,?,?,?)",
+                        (event, uid, text(data, "title"), text(data, "looking_for", 200)))
+    db.execute("INSERT INTO team_members VALUES(?,?)", (cursor.lastrowid, uid))
+
+
+def request_contact(db, user, data):
+    sender = get_profile(db, user, integer(data, "sender_profile"))
+    receiver = one(db, "SELECT * FROM profiles WHERE id=? AND visible=1", integer(data, "receiver_profile"))
+    mode = choice(data, "mode", ("contact", "dating", "join"))
+    if not sender["visible"] or not receiver or receiver["owner"] == user["id"]:
+        raise Invalid("Для запроса обе анкеты должны быть опубликованы.")
+    if mode == "dating" and not (sender["dating"] and receiver["dating"]):
+        raise Invalid("Оба участника должны включить знакомство по интересам.")
+    team_id = None
+    if mode == "join":
+        team_id = integer(data, "team")
+        target = one(db, "SELECT owner FROM teams WHERE id=?", team_id)
+        if not target or target["owner"] != receiver["owner"]:
+            raise Invalid("Команда не найдена.", 404)
+        if one(db, "SELECT 1 FROM team_members WHERE team=? AND user_id=?", team_id, user["id"]):
+            raise Invalid("Ты уже в этой команде.", 409)
+    duplicates = one(db, """SELECT id FROM requests WHERE mode=? AND team IS ?
+                          AND ((sender=? AND receiver=?) OR (sender=? AND receiver=?))
+                          AND status IN ('pending','accepted')""",
+                     mode, team_id, user["id"], receiver["owner"], receiver["owner"], user["id"])
+    if duplicates:
+        raise Invalid("Уже есть активный запрос. Загляни в «Мои запросы».", 409)
+    db.execute("""INSERT INTO requests(sender,receiver,sender_profile,receiver_profile,mode,team)
+                VALUES(?,?,?,?,?,?)""",
+               (user["id"], receiver["owner"], sender["id"], receiver["id"], mode, team_id))
+
+
+def respond(db, user, data):
+    request = one(db, "SELECT * FROM requests WHERE id=?", integer(data, "id"))
+    decision = choice(data, "decision", ("accepted", "declined", "withdrawn"))
+    if not request or user["id"] not in (request["sender"], request["receiver"]):
+        raise Invalid("Запрос не найден.", 404)
+    if decision == "withdrawn":
+        if request["status"] not in ("pending", "accepted"):
+            raise Invalid("Запрос уже закрыт.")
+    elif request["receiver"] != user["id"] or request["status"] != "pending":
+        raise Invalid("На этот запрос уже ответили или он адресован другому участнику.", 403)
+    if decision == "accepted":
+        profiles = rows(db, "SELECT visible,dating FROM profiles WHERE id IN (?,?)",
+                        request["sender_profile"], request["receiver_profile"])
+        if any(not p["visible"] or (request["mode"] == "dating" and not p["dating"]) for p in profiles):
+            raise Invalid("Одна из анкет больше не доступна.")
+        if request["mode"] == "join":
+            db.execute("INSERT OR IGNORE INTO team_members VALUES(?,?)", (request["team"], request["sender"]))
+    db.execute("UPDATE requests SET status=? WHERE id=?", (decision, request["id"]))
+
+
+def state(db, user):
+    if not user:
+        return {"user": None}
+    uid = user["id"]
+    result = {"user": user}
+    result["profiles"] = rows(db, "SELECT * FROM profiles WHERE owner=? ORDER BY id", uid)
+    result["directory"] = rows(db, """SELECT id,name,skills,role,direction,photo,dating,owner
+                                  FROM profiles WHERE visible=1 AND owner<>? ORDER BY name,id""", uid)
+    result["requests"] = rows(db, """SELECT r.id,r.status,r.mode,r.sender,r.team,
+       CASE WHEN r.sender=? THEN receiver.name ELSE sender.name END AS peer,
+       CASE WHEN r.status='accepted' AND sender.visible AND receiver.visible
+         AND (r.mode<>'dating' OR (sender.dating AND receiver.dating))
+         THEN CASE WHEN r.sender=? THEN receiver.contact ELSE sender.contact END ELSE '' END AS contact
+       FROM requests r JOIN profiles sender ON sender.id=r.sender_profile
+       JOIN profiles receiver ON receiver.id=r.receiver_profile
+       WHERE r.sender=? OR r.receiver=? ORDER BY r.id DESC""", uid, uid, uid, uid)
+    result["teams"] = rows(db, """SELECT t.*,COUNT(m.user_id) members,
+       MAX(CASE WHEN m.user_id=? THEN 1 ELSE 0 END) joined,
+       (SELECT MIN(p.id) FROM profiles p WHERE p.owner=t.owner AND p.visible=1) owner_profile
+       FROM teams t LEFT JOIN team_members m ON m.team=t.id GROUP BY t.id ORDER BY t.id""", uid)
+    result["enrollments"] = [r["course"] for r in rows(db, "SELECT course FROM enrollments WHERE user_id=?", uid)]
+    result["plans"] = [r["event"] for r in rows(db, "SELECT event FROM plans WHERE user_id=?", uid)]
+    result["lessons"] = rows(db, """SELECT l.*,v.at,v.method FROM lessons l JOIN enrollments e
+       ON l.course=e.course AND e.user_id=? LEFT JOIN visits v ON v.lesson=l.id AND v.user_id=e.user_id
+       ORDER BY l.starts,l.id""", uid)
+    result["tasks"] = rows(db, """SELECT t.*,s.status,s.feedback,s.submitted FROM tasks t JOIN enrollments e
+       ON t.course=e.course AND e.user_id=? LEFT JOIN submissions s ON s.task=t.id AND s.user_id=e.user_id
+       ORDER BY t.due,t.id""", uid)
+    result["goals"] = rows(db, "SELECT * FROM goals")
+    result["ranking"] = rows(db, """WITH scored AS (
+       SELECT u.id, u.login, (SELECT COUNT(*) FROM visits v WHERE v.user_id=u.id)*10
+       + (SELECT COUNT(*) FROM submissions s WHERE s.user_id=u.id AND s.status='Принято')*25 AS points,
+       (SELECT direction FROM profiles p WHERE p.owner=u.id AND p.visible=1 AND p.direction<>'' ORDER BY id LIMIT 1) direction
+       FROM users u WHERE role='student')
+       SELECT id,CASE WHEN id=? THEN 'Ты' ELSE 'Участник '||id END AS name,points,direction FROM scored
+       ORDER BY points DESC,id""", uid)
+    if user["role"] == "admin":
+        result["admin"] = {
+            "lessons": rows(db, "SELECT * FROM lessons ORDER BY starts DESC,id"),
+            "tasks": rows(db, "SELECT * FROM tasks ORDER BY due,id"),
+            "queue": rows(db, """SELECT s.*,u.login,t.title FROM submissions s JOIN users u ON u.id=s.user_id
+                               JOIN tasks t ON t.id=s.task ORDER BY submitted DESC"""),
+            "students": rows(db, """SELECT u.id,u.login,e.course FROM enrollments e
+                                    JOIN users u ON u.id=e.user_id ORDER BY u.login"""),
+            "visits": rows(db, """SELECT v.*,u.login,l.title FROM visits v JOIN users u ON u.id=v.user_id
+                                  JOIN lessons l ON l.id=v.lesson ORDER BY v.at DESC"""),
+        }
+    return result
+
+
+STUDENT_ACTIONS = {
+    "profile": save_profile, "enroll": enroll, "plan": save_plan, "checkin": checkin, "submit": submit,
+    "team": create_team, "request": request_contact, "respond": respond,
+}
+ADMIN_ACTIONS = {
+    "new-lesson": add_lesson, "toggle-lesson": toggle_lesson, "code": issue_code, "mark": mark_visit,
+    "new-task": add_task, "review": review, "goal": set_goal,
+}
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, path):
+        self.path = path
+        self.hosts = {f"{address[0]}:{address[1]}"}
+        if address[0] == "127.0.0.1":
+            self.hosts.add(f"localhost:{address[1]}")
+        self.attempts = {}
+        super().__init__(address, Handler)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, body, status=200, cookie=None, kind="application/json; charset=utf-8"):
+        payload = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if cookie is not None:
+            duration = SESSION_LIFE if cookie else 0
+            self.send_header("Set-Cookie", f"{COOKIE}={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age={duration}")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def verify_host(self):
+        if self.headers.get("Host") not in self.server.hosts:
+            raise Invalid("Недопустимый адрес сайта.", 403)
+
+    def token(self):
+        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        return cookie[COOKIE].value if COOKIE in cookie else ""
+
+    def session_user(self, db):
+        token = self.token()
+        if not token:
+            return None
+        return one(db, """SELECT u.id,u.login,u.role FROM users u JOIN logins s ON s.user_id=u.id
+                          WHERE s.token=? AND s.expires>?""", token_hash(token), now())
+
+    def do_GET(self):
+        try:
+            self.verify_host()
+            path = urlsplit(self.path).path
+            if path == "/api/state":
+                with database(self.server.path) as db:
+                    result = state(db, self.session_user(db))
+                self.reply(result)
+            elif path in STATIC:
+                name, kind = STATIC[path]
+                self.reply((ROOT / name).read_bytes(), kind=kind)
+            else:
+                self.reply({"error": "Страница не найдена."}, 404)
+        except Invalid as error:
+            self.reply({"error": str(error)}, error.status)
+
+    def do_POST(self):
+        try:
+            self.verify_host()
+            origin = self.headers.get("Origin")
+            if origin and origin != f"http://{self.headers.get('Host')}":
+                raise Invalid("Недопустимый источник запроса.", 403)
+            if self.headers.get_content_type() != "application/json":
+                raise Invalid("Ожидается JSON.", 415)
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 500000:
+                raise Invalid("Запрос пустой или слишком большой.", 413)
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise Invalid("Ожидается объект JSON.")
+            path = urlsplit(self.path).path
+            if not path.startswith("/api/"):
+                raise Invalid("Действие не найдено.", 404)
+            action = path.removeprefix("/api/")
+            cookie = None
+            with database(self.server.path) as db:
+                db.execute("BEGIN IMMEDIATE")
+                user = self.session_user(db)
+                if action in ("login", "register"):
+                    login = text(data, "login", 30).lower()
+                    password = data.get("password")
+                    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+                        raise Invalid("Пароль должен содержать 8–128 символов.")
+                    self.limit(action, self.client_address[0], 60, 30)
+                    if action == "register":
+                        user = add_user(db, login, password, "student")
+                    else:
+                        account = one(db, "SELECT * FROM users WHERE login=?", login)
+                        salt = account["password"].split(":", 1)[0] if account else "0" * 32
+                        digest = password_hash(password, salt)
+                        if not account or not hmac.compare_digest(digest, account["password"]):
+                            raise Invalid("Неверный логин или пароль.", 401)
+                        user = {key: account[key] for key in ("id", "role", "login")}
+                    cookie = secrets.token_urlsafe(32)
+                    db.execute("DELETE FROM logins WHERE expires<=? OR token=?", (now(), token_hash(self.token())))
+                    db.execute("INSERT INTO logins VALUES(?,?,?)", (token_hash(cookie), user["id"], now() + SESSION_LIFE))
+                    result = user
+                elif action == "logout":
+                    db.execute("DELETE FROM logins WHERE token=?", (token_hash(self.token()),))
+                    cookie, result = "", {}
+                else:
+                    if not user:
+                        raise Invalid("Войди в аккаунт.", 401)
+                    if action in ADMIN_ACTIONS and user["role"] != "admin":
+                        raise Invalid("Доступно только администратору.", 403)
+                    operation = ADMIN_ACTIONS.get(action) or STUDENT_ACTIONS.get(action)
+                    if not operation:
+                        raise Invalid("Действие не найдено.", 404)
+                    if action == "checkin":
+                        self.limit(action, user["id"], PERIOD, 8)
+                    result = operation(db, user, data) or {}
+            self.reply(result, cookie=cookie)
+        except Invalid as error:
+            self.reply({"error": str(error)}, error.status)
+        except (ValueError, UnicodeError):
+            self.reply({"error": "Некорректный запрос."}, 400)
+        except sqlite3.IntegrityError:
+            self.reply({"error": "Действие конфликтует с сохранёнными данными."}, 409)
+
+    def limit(self, action, actor, length, maximum):
+        clock = now()
+        hits = self.server.attempts
+        for key in [key for key, entry in hits.items() if entry[0] <= clock]:
+            del hits[key]
+        key = (action, actor)
+        until, count = hits.get(key, (clock + length, 0))
+        if count >= maximum:
+            raise Invalid("Слишком много попыток. Попробуй немного позже.", 429)
+        hits[key] = (until, count + 1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Локальный сервер «Мой ITAM»")
+    parser.add_argument("--db", type=Path, default=ROOT / ".local" / "itam.sqlite3")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--demo", action="store_true", help="Добавить тестовые аккаунты в пустую базу")
+    parser.add_argument("--add-admin", metavar="LOGIN")
+    args = parser.parse_args()
+    args.db.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with database(args.db) as db:
+            bootstrap(db, args.demo)
+            if args.add_admin:
+                add_user(db, args.add_admin.lower(), getpass.getpass("Пароль администратора: "), "admin")
+                return
+    except Invalid as error:
+        parser.exit(1, str(error) + "\n")
+    with Server(("127.0.0.1", args.port), args.db) as server:
+        print(f"Мой ITAM: http://127.0.0.1:{args.port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
