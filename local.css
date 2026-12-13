@@ -1,0 +1,38 @@
+.itam-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin-block: .6rem; }
+.itam-form { display: grid; gap: .65rem; max-width: 40rem; margin-block: .8rem; }
+.itam-form label { display: grid; gap: .3rem; min-width: 0; }
+.itam-form .itam-check { display: flex; align-items: start; gap: .45rem; }
+.itam-form input:not([type="checkbox"]), .itam-form select, .itam-form textarea {
+  margin: 0; width: 100%; padding: .55rem .65rem; min-height: 44px;
+  background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; font: inherit;
+}
+.itam-form input[type="checkbox"] { width: auto; margin: .25rem 0 0; }
+.itam-form textarea { resize: vertical; min-height: 90px; }
+.itam-form button, .itam-actions button, .itam-list button { min-height: 42px; }
+.itam-form select, .itam-form input[type="datetime-local"] { color-scheme: dark; }
+.itam-list { padding-inline-start: 1.3rem; }
+.itam-list li { margin-block: .55rem; }
+.itam-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.itam-code { font-size: 2rem; letter-spacing: .2em; margin: .4rem 0; font-variant-numeric: tabular-nums; }
+.service-links { padding-inline-start: 1.25rem; }
+.service-links li { margin-block: .45rem; }
+.service-links a, #credit-info a { color: var(--accent); }
+#admin-code img { padding: .35rem; background: white; }
+#itam-status {
+  position: fixed; z-index: 3; left: 50%; bottom: max(75px, calc(60px + env(safe-area-inset-bottom)));
+  margin: 0; width: min(94vw, 40rem); transform: translateX(-50%); padding: .8rem 1rem;
+  color: var(--ink); background: #25213a; border: 1px solid #9a84e5; border-radius: 12px;
+}
+#itam-status.itam-error { border-color: #fea8a8; background: #39232b; }
+#quiz-matches > h3:not(:first-child) { margin-top: 1.3rem; }
+.quiz-choices { padding: .6rem 0 0; border: 0; margin: 0; }
+.quiz-choices legend { font-weight: 700; }
+.quiz-choices label {
+  display: flex; align-items: center; gap: .55rem; min-height: 44px;
+  border: 1px solid var(--line); padding: .5rem .65rem; border-radius: 8px; margin-block: .4rem;
+}
+.quiz-choices input[type="radio"] { width: auto; margin: 0; accent-color: var(--accent); }
+#organizer details, #shared-team details, #local-studies details,
+#local-deadlines details, #hackathon-teams details { margin-block: .55rem; }
+#organizer summary, #shared-team summary, #local-studies summary,
+#local-deadlines summary, #hackathon-teams summary { cursor: pointer; min-height: 2.4rem; }
