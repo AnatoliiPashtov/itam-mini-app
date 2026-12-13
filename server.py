@@ -2,6 +2,7 @@
 import argparse
 import base64
 import getpass
+import gzip
 import hashlib
 import hmac
 import io
@@ -604,6 +605,10 @@ class Server(ThreadingHTTPServer):
             html = externalize_public_images(html, self.assets)
         for endpoint in ("/", "/index.html"):
             self.assets[endpoint] = html, kind
+        compressed_html = gzip.compress(html, mtime=0)
+        self.gzip_assets = {"/": compressed_html, "/index.html": compressed_html}
+        for endpoint in ("/local.js", "/local.css"):
+            self.gzip_assets[endpoint] = gzip.compress(self.assets[endpoint][0], mtime=0)
         self.hosts = {f"{address[0]}:{address[1]}"}
         if address[0] == "127.0.0.1":
             self.hosts.add(f"localhost:{address[1]}")
@@ -614,11 +619,18 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, body, status=200, cookie=None, kind="application/json; charset=utf-8"):
+    def reply(self, body, status=200, cookie=None, kind="application/json; charset=utf-8", gzip_body=None):
         payload = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        use_gzip = gzip_body is not None and self.accepts_gzip()
+        if use_gzip:
+            payload = gzip_body
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(payload)))
+        if gzip_body is not None:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Cache-Control", "public, max-age=86400, immutable" if kind == "image/webp" else "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if self.server.public_url:
@@ -630,6 +642,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", f"{name}={token}; HttpOnly; {options}; Path=/; Max-Age={duration}")
         self.end_headers()
         self.wfile.write(payload)
+
+    def accepts_gzip(self):
+        for encoding in self.headers.get("Accept-Encoding", "").split(","):
+            name, _, params = encoding.partition(";")
+            if name.strip().lower() == "gzip":
+                if not params:
+                    return True
+                key, _, quality = params.partition("=")
+                try:
+                    return key.strip().lower() == "q" and 0 < float(quality) <= 1
+                except ValueError:
+                    return False
+        return False
 
     def verify_host(self):
         if self.headers.get("Host") not in self.server.hosts:
@@ -676,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({"requests": result})
             elif path in self.server.assets:
                 body, kind = self.server.assets[path]
-                self.reply(body, kind=kind)
+                self.reply(body, kind=kind, gzip_body=self.server.gzip_assets.get(path))
             else:
                 self.reply({"error": "Страница не найдена."}, 404)
         except Invalid as error:
