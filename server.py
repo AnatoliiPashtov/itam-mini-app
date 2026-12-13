@@ -272,7 +272,10 @@ def checkin(db, user, data):
 
 
 def add_lesson(db, user, data):
-    db.execute("INSERT INTO lessons(course,title,starts) VALUES(?,?,?)",
+    db.execute("""INSERT INTO lessons(id,course,title,starts)
+                  SELECT MAX(COALESCE(MAX(id),0),COALESCE(
+                    (SELECT CAST(value AS INTEGER) FROM settings WHERE key='lesson_id_floor'),0
+                  ))+1,?,?,? FROM lessons""",
                (catalog_item(db, data, "course"), text(data, "title"), integer(data, "starts")))
 
 
@@ -352,6 +355,13 @@ def reset_history(db, user, data):
         raise Invalid("Подтверди очистку выбранных разделов.")
     if "summary" in selected or "visits" in selected:
         db.execute("DELETE FROM visits")
+    if "visits" in selected:
+        # Existing QR codes and open browser tabs refer to these IDs.
+        db.execute("""INSERT INTO settings(key,value)
+                      SELECT 'lesson_id_floor',MAX(id) FROM lessons HAVING COUNT(*)>0
+                      ON CONFLICT(key) DO UPDATE SET value=excluded.value""")
+        db.execute("DELETE FROM lessons")
+    elif "summary" in selected:
         db.execute("UPDATE lessons SET checkin_open=0 WHERE checkin_open=1")
     if "summary" in selected or "tasks" in selected:
         db.execute("DELETE FROM submissions")

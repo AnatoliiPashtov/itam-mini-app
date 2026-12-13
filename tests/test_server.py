@@ -171,9 +171,13 @@ class StudyAndCommunityTests(unittest.TestCase):
         server.reset_history(self.db, self.admin, {"sections": ["visits"], "confirmed": True})
         result = server.state(self.db, self.admin)
         self.assertEqual(result["admin"]["visits"], [])
-        self.assertEqual(result["admin"]["lessons"][0]["checkin_open"], 0)
+        self.assertEqual(result["admin"]["lessons"], [])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM hidden_visits").fetchone()[0], 0)
         self.assertEqual(len(result["admin"]["queue"]), 1)
+        server.add_lesson(self.db, self.admin, {"course": "python", "title": "Новое занятие", "starts": 120})
+        new_lesson = server.state(self.db, self.admin)["admin"]["lessons"][0]["id"]
+        self.assertGreater(new_lesson, 1)
+        server.toggle_lesson(self.db, self.admin, {"lesson": new_lesson, "open": True})
 
         server.reset_history(self.db, self.admin, {"sections": ["summary"], "confirmed": True})
         result = server.state(self.db, self.admin)
@@ -181,6 +185,7 @@ class StudyAndCommunityTests(unittest.TestCase):
         self.assertEqual(result["admin"]["queue"], [])
         self.assertEqual(len(result["admin"]["tasks"]), 1)
         self.assertEqual(len(result["goals"]), 1)
+        self.assertEqual(result["admin"]["lessons"][0]["checkin_open"], 0)
 
         server.reset_history(self.db, self.admin, {"sections": ["tasks", "certificates"], "confirmed": True})
         result = server.state(self.db, self.admin)

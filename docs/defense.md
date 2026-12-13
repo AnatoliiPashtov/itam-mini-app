@@ -63,7 +63,7 @@ POST-операции передают JSON. Ошибка возвращаетс
 | POST `/api/submit` | `task`, `answer` | Записанный на курс |
 | POST `/api/team`, `/api/request`, `/api/respond` | `event,title,looking_for`; `sender_profile,receiver_profile,mode,team?`; `id,decision` | Участник или сторона запроса |
 | POST `/api/new-activity` | `kind,title,description,room`; `schedule` для курса или `starts` для мероприятия | Организатор |
-| POST `/api/reset-history` | `sections` — нужные разделы из `summary,visits,tasks,certificates`; `confirmed: true` | Организатор |
+| POST `/api/reset-history` | `sections` — нужные разделы из `summary,visits,tasks,certificates`, где `visits` очищает занятия и посещения; `confirmed: true` | Организатор |
 | POST `/api/new-lesson`, `/api/toggle-lesson`, `/api/code`, `/api/mark` | `course,title,starts`; `lesson,open`; `lesson` → `code,qr,expires`; `lesson,student` | Организатор |
 | POST `/api/new-task`, `/api/review`, `/api/goal` | `course,title,instructions,due`; `task,student,status,feedback`; `course,visits,tasks` | Организатор |
 
