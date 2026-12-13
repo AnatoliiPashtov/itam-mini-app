@@ -160,7 +160,7 @@
       (profile.visible ? " · видна участникам" : " · скрыта") + " " +
       button("Открыть", "profile", profile.id) + "</li>").join("");
     const value = (name) => 'value="' + esc(current?.[name]) + '"';
-    mount.innerHTML = box("Мои анкеты", (list ? '<ul class="itam-list">' + list + '</ul>' :
+    mount.innerHTML = box("Мои анкеты", sessionLabel() + (list ? '<ul class="itam-list">' + list + '</ul>' :
       "<p>Здесь появятся сохранённые анкеты.</p>") + '<div class="itam-actions">' +
       button("Новая анкета", "profile") + button("Мои запросы", "inbox") +
       button("Посещения и сертификаты", "studies") + "</div>") +
@@ -181,6 +181,13 @@
         (profiles.length ? button("Импортировать анкеты из этого браузера", "import-local") : "") +
         form("import-file", input("Файл старых анкет (JSON)", "file", 'required type="file" accept=".json,application/json"'), "Импортировать файл"));
     mount.querySelector('select[name="direction"]').value = current?.direction || "";
+  }
+
+  function sessionLabel() {
+    if (!data.admin) return '<p class="muted">Твой студенческий сеанс · №' + data.user.id + '</p>';
+    return '<p>Сейчас открыт режим организатора. Анкеты здесь принадлежат организатору.</p>' +
+      '<div class="itam-actions">' + button("Перейти в режим студента", "student-mode") +
+      (data.profiles.length ? button("Перенести анкеты в студенческий сеанс", "transfer-profiles") : '') + '</div>';
   }
 
   async function importProfiles(list) {
@@ -207,9 +214,14 @@
 
   function sendRequest(target, mode, team = 0) {
     const eligible = data.profiles.filter((p) => p.visible && (mode !== "dating" || p.dating));
-    if (!eligible.length) return '<p class="muted">Опубликуй подходящую анкету, чтобы отправить запрос.</p>';
+    if (!eligible.length) return '<p class="muted">Опубликуй свою анкету' +
+      (mode === "dating" ? " и включи знакомства по интересам" : "") + ', чтобы отправить запрос.</p>' +
+      button("Открыть мою анкету", "publish-profile");
+    const sender = eligible.length === 1 ? hidden("sender_profile", eligible[0].id) +
+      '<p class="muted">Отправитель: ' + esc(eligible[0].name) + '</p>' :
+      choice("От чьего имени", "sender_profile", eligible.map((p) => [p.id, p.name]));
     return form("request", hidden("receiver_profile", target) + hidden("mode", mode) +
-      (team ? hidden("team", team) : "") + choice("От чьего имени", "sender_profile", eligible.map((p) => [p.id, p.name])),
+      (team ? hidden("team", team) : "") + sender,
       mode === "join" ? "Подать заявку" : "Запросить контакт");
   }
 
@@ -222,7 +234,11 @@
     const query = mount.querySelector("#shared-search")?.value || "";
     const match = mount.querySelector("#shared-role")?.value || "";
     const inbox = $("request-inbox");
-    mount.innerHTML = box("Мои запросы", '<div id="request-inbox" aria-live="polite"></div>') +
+    const profileHelp = !data.profiles.some((profile) => profile.visible)
+      ? '<p>У тебя пока нет опубликованной анкеты. Она нужна, чтобы отправлять и получать запросы.</p>' +
+        button("Опубликовать мою анкету", "publish-profile")
+      : '<p class="muted">Чтобы отправить запрос, открой анкету другого участника ниже и нажми «Запросить контакт».</p>';
+    mount.innerHTML = box("Мои запросы", sessionLabel() + profileHelp + '<div id="request-inbox" aria-live="polite"></div>') +
       box(directoryMode === "dating" ? "Знакомства по интересам" : "Анкеты участников",
       '<div class="itam-actions">' + button("Напарники", "mode", "contact") + button("Знакомства по интересам", "mode", "dating") +
       button("Обновить список", "refresh") +
@@ -304,7 +320,8 @@
     mount.innerHTML = visible.map((p) => '<details data-similarity="' + similarity(p) + '"><summary>' + esc(p.name) + ' · ' + esc(p.role || "Роль не указана") +
       '</summary>' + (p.photo ? '<img class="student-photo" src="' + esc(p.photo) + '" loading="lazy" alt="Фото анкеты">' : "") +
       '<p>' + esc(p.skills || "Навыки не указаны") + '</p>' + sendRequest(p.id, directoryMode) + '</details>').join("") ||
-      "<p>Подходящих анкет пока нет.</p>";
+      (data.directory.length ? "<p>Подходящих анкет пока нет.</p>" :
+        "<p>Здесь появятся опубликованные анкеты других участников. Для проверки открой сайт во втором профиле браузера или в инкогнито.</p>");
   }
 
   function drawTeams() {
@@ -571,7 +588,7 @@
           photo, visible: values.visible === "on", dating: values.dating === "on" });
         editProfile = result.id;
         await refresh();
-        notice("Анкета сохранена.");
+        notice(values.visible === "on" ? "Анкета сохранена и видна другим участникам." : "Анкета сохранена. Сейчас она скрыта.");
       } else {
         for (const key of ["task", "lesson", "student", "sender_profile", "receiver_profile", "team", "visits", "tasks"]) {
           if (key in values) values[key] = Number(values[key]);
@@ -580,6 +597,7 @@
           if (key in values) values[key] = Math.floor(new Date(values[key]).getTime() / 1000);
         }
         await perform(action, values, action === "request" ? "Запрос отправлен. Он в разделе «Исходящие»." : undefined);
+        if (action === "request" && !$("team").hidden) $("shared-team").scrollIntoView();
       }
     } catch (error) {
       notice(error.message, true);
@@ -615,6 +633,26 @@
           break;
         case "inbox":
           openPage("team");
+          break;
+        case "publish-profile":
+          editProfile = data.profiles[0]?.id ?? null;
+          openPage("profile");
+          document.querySelector('[data-profile-tab="student-panel"]').click();
+          drawProfiles();
+          document.querySelector('#shared-profiles [name="visible"]')?.focus();
+          break;
+        case "transfer-profiles": {
+          if (!window.confirm("Перенести анкеты без истории запросов в студенческий сеанс этого браузера?")) break;
+          const result = await api("transfer-profiles", {});
+          editProfile = null;
+          await perform("logout", {}, result.message);
+          openPage("profile");
+          break;
+        }
+        case "student-mode":
+          editProfile = null;
+          await perform("logout", {}, "Открыт студенческий сеанс.");
+          openPage("profile");
           break;
         case "delete-profile":
           if (!window.confirm("Удалить анкету и закрыть её активные запросы?")) break;

@@ -109,6 +109,20 @@ class StudyAndCommunityTests(unittest.TestCase):
         closed = server.requests_for(self.db, self.peer["id"])[0]
         self.assertEqual((closed["peer"], closed["status"], closed["contact"]), ("Удалённая анкета", "withdrawn", ""))
 
+    def test_move_organizer_profile_without_changing_request_participants(self):
+        movable = self.profile(self.admin, "Анкета без запросов", "")
+        linked = self.profile(self.admin, "Анкета с запросом", "")
+        receiver = self.profile(self.peer, "Напарник", "")
+        server.request_contact(self.db, self.admin, {
+            "sender_profile": linked, "receiver_profile": receiver, "mode": "contact",
+        })
+        server.transfer_organizer_profiles(self.db, self.admin, self.student)
+        self.assertEqual([p["id"] for p in server.state(self.db, self.student)["profiles"]], [movable])
+        self.assertEqual([p["id"] for p in server.state(self.db, self.admin)["profiles"]], [linked])
+        self.assertEqual(server.requests_for(self.db, self.peer["id"])[0]["sender"], self.admin["id"])
+        with self.assertRaises(server.Invalid):
+            server.transfer_organizer_profiles(self.db, self.admin, self.student)
+
     def test_legacy_import_preserves_multiple_owned_profiles(self):
         import_data = {"legacy": "old-id", "name": "Старая анкета", "direction": ""}
         first = server.save_profile(self.db, self.student, import_data)

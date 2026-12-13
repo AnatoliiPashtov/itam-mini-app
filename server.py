@@ -191,6 +191,16 @@ def delete_profile(db, user, data):
     return {"message": "Анкета удалена."}
 
 
+def transfer_organizer_profiles(db, organizer, student):
+    transferred = db.execute("""UPDATE profiles SET owner=?,legacy=NULL
+        WHERE owner=? AND name<>'' AND NOT EXISTS (
+          SELECT 1 FROM requests r WHERE r.sender_profile=profiles.id OR r.receiver_profile=profiles.id
+        )""", (student["id"], organizer["id"])).rowcount
+    if not transferred:
+        raise Invalid("Нет анкет без истории запросов, которые можно перенести.")
+    return {"message": f"Анкеты перенесены в студенческий сеанс: {transferred}."}
+
+
 def catalog_item(db, data, kind):
     field, original = ("course", COURSES) if kind == "course" else ("event", EVENTS)
     item = text(data, field, 80)
@@ -651,6 +661,14 @@ class Handler(BaseHTTPRequestHandler):
                         db.execute("DELETE FROM logins WHERE token=?", (token_hash(self.token(name)),))
                         cookie = (name, "", 0)
                     result = {}
+                elif action == "transfer-profiles":
+                    if not user or user["role"] != "admin":
+                        raise Invalid("Доступно только организатору.", 403)
+                    student = self.session_user(db, COOKIE)
+                    if not student or student["role"] != "student":
+                        student = add_guest(db)
+                        cookie = new_session(db, student, COOKIE, GUEST_LIFE)
+                    result = transfer_organizer_profiles(db, user, student)
                 else:
                     if not user:
                         raise Invalid("Перезагрузи страницу, чтобы восстановить доступ.", 401)
