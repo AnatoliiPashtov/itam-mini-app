@@ -607,17 +607,21 @@ const courseSchedule = {
   web: ["Понедельник и среда", "Б-412"],
   ui: ["Четверг и суббота", "Б-210"]
 };
-function scheduleLine(id) {
+function scheduleLine(values) {
   const line = document.createElement("p");
   line.className = "course-schedule";
-  for (const value of courseSchedule[id]) {
+  for (const value of values) {
     const item = document.createElement("span");
     item.textContent = value;
     line.append(item);
   }
   return line;
 }
-const activityCards = activities.map((activity) => {
+function activitySchedule(activity) {
+  return activity.schedule || courseSchedule[activity.id] || [];
+}
+
+function createActivityCard(activity) {
   const article = document.createElement("article");
   article.dataset.activity = activity.id;
   const category = document.createElement("p");
@@ -666,11 +670,23 @@ const activityCards = activities.map((activity) => {
     details.append(teams);
   }
   article.append(category);
-  if (activity.kind === "course") article.append(scheduleLine(activity.id));
+  const schedule = activitySchedule(activity);
+  if (schedule.length) article.append(scheduleLine(schedule));
   article.append(details);
   byId("catalog-items").append(article);
   return { activity, article, toggle };
-});
+}
+const activityCards = activities.map(createActivityCard);
+
+function addActivityCards(entries) {
+  const known = new Set(activities.map(({ id }) => id));
+  for (const activity of entries) {
+    if (known.has(activity.id)) continue;
+    known.add(activity.id);
+    activities.push(activity);
+    activityCards.push(createActivityCard(activity));
+  }
+}
 
 function renderCatalog() {
   const query = catalogSearch.value.trim().toLocaleLowerCase("ru");
@@ -695,16 +711,16 @@ function renderCatalog() {
   }
   byId("catalog-empty").hidden = visible > 0;
   const myCourses = activities.filter(({ kind, id }) => kind === "course" && id !== "python" && enrolled.has(id));
-  byId("enrolled-courses").replaceChildren(...myCourses.map(({ id, title, description }) => {
+  byId("enrolled-courses").replaceChildren(...myCourses.map((activity) => {
     const card = document.createElement("article");
     const heading = document.createElement("h2");
-    heading.textContent = title;
+    heading.textContent = activity.title;
     const text = document.createElement("p");
-    text.textContent = description;
+    text.textContent = activity.description;
     const status = document.createElement("p");
     status.className = "status";
     status.textContent = "Вы записаны";
-    card.append(heading, scheduleLine(id), text, status);
+    card.append(heading, scheduleLine(activitySchedule(activity)), text, status);
     return card;
   }));
   const savedActivities = activities.filter((activity) => activity.kind === "event" && plans.has(activity.id));
@@ -883,9 +899,9 @@ function renderWrapped() {
     : "Достижений пока нет.";
 }
 
-const wheelEvents = activities.filter(({ kind }) => kind === "event");
 let wheelChoice = null;
 byId("spin-wheel").addEventListener("click", () => {
+  const wheelEvents = activities.filter(({ kind }) => kind === "event");
   const available = wheelEvents.filter((activity) => activity !== wheelChoice);
   const choices = available.length ? available : wheelEvents;
   wheelChoice = choices[Math.floor(Math.random() * choices.length)];

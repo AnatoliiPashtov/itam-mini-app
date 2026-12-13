@@ -18,6 +18,11 @@ CREATE TABLE IF NOT EXISTS enrollments(
 CREATE TABLE IF NOT EXISTS plans(
   user_id INTEGER NOT NULL REFERENCES users(id), event TEXT NOT NULL, PRIMARY KEY(user_id,event)
 );
+CREATE TABLE IF NOT EXISTS catalog_activities(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('course','event')),
+  title TEXT NOT NULL, description TEXT NOT NULL, room TEXT NOT NULL,
+  schedule TEXT NOT NULL, starts INTEGER
+);
 CREATE TABLE IF NOT EXISTS lessons(
   id INTEGER PRIMARY KEY, course TEXT NOT NULL, title TEXT NOT NULL, starts INTEGER NOT NULL,
   checkin_open INTEGER NOT NULL DEFAULT 0
@@ -25,6 +30,10 @@ CREATE TABLE IF NOT EXISTS lessons(
 CREATE TABLE IF NOT EXISTS visits(
   user_id INTEGER NOT NULL REFERENCES users(id), lesson INTEGER NOT NULL REFERENCES lessons(id),
   method TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(user_id,lesson)
+);
+CREATE TABLE IF NOT EXISTS hidden_visits(
+  user_id INTEGER NOT NULL, lesson INTEGER NOT NULL, PRIMARY KEY(user_id,lesson),
+  FOREIGN KEY(user_id,lesson) REFERENCES visits(user_id,lesson) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS tasks(
   id INTEGER PRIMARY KEY, course TEXT NOT NULL, title TEXT NOT NULL, instructions TEXT NOT NULL,

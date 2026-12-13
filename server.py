@@ -179,13 +179,37 @@ def save_profile(db, user, data):
     return {"id": profile_id}
 
 
+def catalog_item(db, data, kind):
+    field, original = ("course", COURSES) if kind == "course" else ("event", EVENTS)
+    item = text(data, field, 80)
+    if item not in original and not one(db, "SELECT id FROM catalog_activities WHERE id=? AND kind=?", item, kind):
+        raise Invalid("Курс не найден." if kind == "course" else "Мероприятие не найдено.", 404)
+    return item
+
+
+def create_activity(db, user, data):
+    kind = choice(data, "kind", ("course", "event"))
+    item = "catalog-" + secrets.token_hex(8)
+    schedule = text(data, "schedule", 120) if kind == "course" else ""
+    starts = integer(data, "starts", maximum=253402300799) if kind == "event" else None
+    db.execute("""INSERT INTO catalog_activities(id,kind,title,description,room,schedule,starts)
+                  VALUES(?,?,?,?,?,?,?)""",
+               (item, kind, text(data, "title"), text(data, "description", 2000),
+                text(data, "room", 120), schedule, starts))
+    return {"id": item, "message": "Курс добавлен в каталог." if kind == "course" else "Мероприятие добавлено в каталог."}
+
+
+def catalog(db):
+    return rows(db, "SELECT * FROM catalog_activities ORDER BY rowid")
+
+
 def enroll(db, user, data):
     db.execute("INSERT OR IGNORE INTO enrollments VALUES(?,?)",
-               (user["id"], choice(data, "course", COURSES)))
+               (user["id"], catalog_item(db, data, "course")))
 
 
 def save_plan(db, user, data):
-    event = choice(data, "event", EVENTS)
+    event = catalog_item(db, data, "event")
     if flag(data, "saved"):
         db.execute("INSERT OR IGNORE INTO plans VALUES(?,?)", (user["id"], event))
     else:
@@ -249,7 +273,7 @@ def checkin(db, user, data):
 
 def add_lesson(db, user, data):
     db.execute("INSERT INTO lessons(course,title,starts) VALUES(?,?,?)",
-               (choice(data, "course", COURSES), text(data, "title"), integer(data, "starts")))
+               (catalog_item(db, data, "course"), text(data, "title"), integer(data, "starts")))
 
 
 def toggle_lesson(db, user, data):
@@ -264,9 +288,22 @@ def mark_visit(db, user, data):
     db.execute("INSERT OR IGNORE INTO visits VALUES(?,?,?,?)", (student, lesson["id"], "admin", now()))
 
 
+def visit_history(db, user, data):
+    hide = data.get("hidden")
+    if type(hide) is not bool:
+        raise Invalid("Укажи, нужно ли скрыть историю.")
+    uid = user["id"]
+    if hide:
+        db.execute("""INSERT OR IGNORE INTO hidden_visits(user_id,lesson)
+                      SELECT user_id,lesson FROM visits WHERE user_id=?""", (uid,))
+        return {"message": "История посещений очищена."}
+    db.execute("DELETE FROM hidden_visits WHERE user_id=?", (uid,))
+    return {"message": "История посещений восстановлена."}
+
+
 def add_task(db, user, data):
     db.execute("INSERT INTO tasks(course,title,instructions,due) VALUES(?,?,?,?)",
-               (choice(data, "course", COURSES), text(data, "title"), text(data, "instructions", 2000),
+               (catalog_item(db, data, "course"), text(data, "title"), text(data, "instructions", 2000),
                 integer(data, "due")))
 
 
@@ -302,7 +339,7 @@ def review(db, user, data):
 
 def set_goal(db, user, data):
     db.execute("INSERT OR REPLACE INTO goals VALUES(?,?,?)",
-               (choice(data, "course", COURSES), integer(data, "visits", 0, 100),
+               (catalog_item(db, data, "course"), integer(data, "visits", 0, 100),
                 integer(data, "tasks", 0, 100)))
 
 
@@ -368,6 +405,7 @@ def state(db, user):
         return {"user": None}
     uid = user["id"]
     result = {"user": user if user["role"] == "admin" else {"id": uid, "role": "student"}}
+    result["catalog"] = catalog(db)
     result["profiles"] = rows(db, "SELECT * FROM profiles WHERE owner=? ORDER BY id", uid)
     result["directory"] = rows(db, """SELECT id,name,skills,role,direction,photo,dating,owner
                                   FROM profiles WHERE visible=1 AND owner<>? ORDER BY name,id""", uid)
@@ -385,8 +423,10 @@ def state(db, user):
        FROM teams t LEFT JOIN team_members m ON m.team=t.id GROUP BY t.id ORDER BY t.id""", uid)
     result["enrollments"] = [r["course"] for r in rows(db, "SELECT course FROM enrollments WHERE user_id=?", uid)]
     result["plans"] = [r["event"] for r in rows(db, "SELECT event FROM plans WHERE user_id=?", uid)]
-    result["lessons"] = rows(db, """SELECT l.*,v.at,v.method FROM lessons l JOIN enrollments e
+    result["lessons"] = rows(db, """SELECT l.*,v.at,v.method,h.lesson IS NOT NULL AS history_hidden
+       FROM lessons l JOIN enrollments e
        ON l.course=e.course AND e.user_id=? LEFT JOIN visits v ON v.lesson=l.id AND v.user_id=e.user_id
+       LEFT JOIN hidden_visits h ON h.lesson=v.lesson AND h.user_id=v.user_id
        ORDER BY l.starts,l.id""", uid)
     result["tasks"] = rows(db, """SELECT t.*,s.status,s.feedback,s.submitted FROM tasks t JOIN enrollments e
        ON t.course=e.course AND e.user_id=? LEFT JOIN submissions s ON s.task=t.id AND s.user_id=e.user_id
@@ -415,9 +455,10 @@ def state(db, user):
 
 STUDENT_ACTIONS = {
     "profile": save_profile, "enroll": enroll, "plan": save_plan, "checkin": checkin, "submit": submit,
-    "team": create_team, "request": request_contact, "respond": respond,
+    "team": create_team, "request": request_contact, "respond": respond, "visit-history": visit_history,
 }
 ADMIN_ACTIONS = {
+    "new-activity": create_activity,
     "new-lesson": add_lesson, "toggle-lesson": toggle_lesson, "code": issue_code, "mark": mark_visit,
     "new-task": add_task, "review": review, "goal": set_goal,
 }
@@ -479,6 +520,10 @@ class Handler(BaseHTTPRequestHandler):
                 with database(self.server.path) as db:
                     result = state(db, self.session_user(db))
                 self.reply({**result, "session_mode": SESSION_MODE})
+            elif path == "/api/catalog":
+                with database(self.server.path) as db:
+                    result = catalog(db)
+                self.reply({"activities": result})
             elif path in self.server.assets:
                 body, kind = self.server.assets[path]
                 self.reply(body, kind=kind)

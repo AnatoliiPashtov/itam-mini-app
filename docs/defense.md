@@ -53,13 +53,16 @@ POST-операции передают JSON. Ошибка возвращаетс
 | Метод и путь | Основные данные | Кто выполняет |
 |---|---|---|
 | GET `/api/state` | Версия сеансов `session_mode`, записи текущего сеанса, опубликованные анкеты, команды, учебные данные; для организатора отдельный блок | Любой, данные выдаются после открытия сеанса |
+| GET `/api/catalog` | Курсы и мероприятия, добавленные организатором | Любой |
 | POST `/api/guest` | `{}`, создать или продолжить студенческий сеанс | Студент без пароля |
 | POST `/api/login`, `/api/logout` | `login`, `password` для входа организатора; `{}` для выхода | Организатор |
 | POST `/api/profile` | `id?`, `name`, `group_name`, `skills`, `role`, `direction`, `photo`, `contact`, `visible`, `dating`, `legacy?` | Владелец |
 | POST `/api/enroll`, `/api/plan` | `course` или `event` и `saved` | Вошедший участник |
 | POST `/api/checkin` | `lesson`, `value` | Записанный на курс |
+| POST `/api/visit-history` | `hidden` — скрыть текущие записи (`true`) или вернуть их (`false`) | Владелец истории |
 | POST `/api/submit` | `task`, `answer` | Записанный на курс |
 | POST `/api/team`, `/api/request`, `/api/respond` | `event,title,looking_for`; `sender_profile,receiver_profile,mode,team?`; `id,decision` | Участник или сторона запроса |
+| POST `/api/new-activity` | `kind,title,description,room`; `schedule` для курса или `starts` для мероприятия | Организатор |
 | POST `/api/new-lesson`, `/api/toggle-lesson`, `/api/code`, `/api/mark` | `course,title,starts`; `lesson,open`; `lesson` → `code,qr,expires`; `lesson,student` | Организатор |
 | POST `/api/new-task`, `/api/review`, `/api/goal` | `course,title,instructions,due`; `task,student,status,feedback`; `course,visits,tasks` | Организатор |
 

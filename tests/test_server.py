@@ -104,6 +104,48 @@ class StudyAndCommunityTests(unittest.TestCase):
         self.assertEqual(server.state(self.db, guest)["enrollments"], ["python"])
         self.assertEqual(server.state(self.db, another)["enrollments"], [])
 
+    def test_created_activities_are_usable_from_student_and_organizer_flows(self):
+        fields = {"title": "Новая активность", "description": "Описание", "room": "Б-401"}
+        course = server.create_activity(self.db, self.admin, {
+            **fields, "kind": "course", "schedule": "Среда, 18:00",
+        })["id"]
+        event = server.create_activity(self.db, self.admin, {
+            **fields, "kind": "event", "starts": 1800000000,
+        })["id"]
+        server.enroll(self.db, self.student, {"course": course})
+        server.save_plan(self.db, self.student, {"event": event, "saved": True})
+        server.add_lesson(self.db, self.admin, {"course": course, "title": "Занятие", "starts": 1800000000})
+        server.add_task(self.db, self.admin, {
+            "course": course, "title": "Задание", "instructions": "Инструкция", "due": 1800001000,
+        })
+        server.set_goal(self.db, self.admin, {"course": course, "visits": 1, "tasks": 1})
+        result = server.state(self.db, self.student)
+        self.assertEqual([(item["id"], item["kind"]) for item in result["catalog"]], [(course, "course"), (event, "event")])
+        self.assertEqual(result["enrollments"], [course])
+        self.assertEqual(result["plans"], [event])
+        self.assertEqual(result["lessons"][0]["course"], course)
+        self.assertEqual(result["tasks"][0]["course"], course)
+        self.assertEqual(result["goals"][0]["course"], course)
+        with self.assertRaises(server.Invalid):
+            server.enroll(self.db, self.student, {"course": event})
+
+    def test_history_clear_affects_only_existing_entries_and_can_be_reversed(self):
+        for student in (self.student, self.peer):
+            server.enroll(self.db, student, {"course": "python"})
+        for label in ("Первое", "Второе"):
+            server.add_lesson(self.db, self.admin, {"course": "python", "title": label, "starts": 100})
+        for student in (self.student, self.peer):
+            server.mark_visit(self.db, self.admin, {"lesson": 1, "student": student["id"]})
+        server.visit_history(self.db, self.student, {"hidden": True})
+        server.mark_visit(self.db, self.admin, {"lesson": 2, "student": self.student["id"]})
+        result = server.state(self.db, self.student)
+        self.assertEqual([lesson["history_hidden"] for lesson in result["lessons"]], [1, 0])
+        self.assertEqual(server.state(self.db, self.peer)["lessons"][0]["history_hidden"], 0)
+        self.assertEqual(len(server.state(self.db, self.admin)["admin"]["visits"]), 3)
+        self.assertEqual(next(p["points"] for p in result["ranking"] if p["id"] == self.student["id"]), 20)
+        server.visit_history(self.db, self.student, {"hidden": False})
+        self.assertEqual([x["history_hidden"] for x in server.state(self.db, self.student)["lessons"]], [0, 0])
+
 
 if __name__ == "__main__":
     unittest.main()

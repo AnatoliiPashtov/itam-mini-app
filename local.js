@@ -24,7 +24,6 @@
     '<textarea name="' + name + '" maxlength="' + max + '"' + (required ? " required" : "") + '>' +
     esc(initial) + '</textarea></label>';
   const loading = '<p>Подключаем данные студента…</p>';
-  const allCourses = activities.filter(({ kind }) => kind === "course").map(({ id, title }) => [id, title]);
   const directionNames = ["Программирование", "Аналитика", "Дизайн"];
   const statuses = ["На проверке", "Принято", "Требует исправления"];
   const requestLabels = {
@@ -61,6 +60,7 @@
 
   function useState(next) {
     data = next;
+    mergeCatalog(data.catalog || []);
     enrolled.clear();
     plans.clear();
     for (const id of data.enrollments || []) enrolled.add(id);
@@ -90,6 +90,12 @@
     drawStudies();
     drawRanking();
     drawOrganizer();
+  }
+
+  function mergeCatalog(entries) {
+    addActivityCards(entries.map((activity) => ({
+      ...activity, schedule: [activity.kind === "event" ? date(activity.starts) : activity.schedule, activity.room]
+    })));
   }
 
   async function refresh() {
@@ -284,8 +290,11 @@
     $("study-home").hidden = false;
     $("study-home").innerHTML = "<h2>Напоминания</h2>" + (reminders.join("") ||
       '<p>Ближайших занятий и открытых заданий на два дня нет.</p>') + button("Открыть задания", "deadlines");
-    const history = data.lessons.filter(({ at }) => at).map((lesson) => '<li>' + esc(title(lesson.course)) +
+    const history = data.lessons.filter(({ at, history_hidden }) => at && !history_hidden).map((lesson) => '<li>' + esc(title(lesson.course)) +
       ' · ' + esc(lesson.title) + ' · ' + date(lesson.at) + '</li>').join("");
+    const hiddenHistory = data.lessons.some(({ history_hidden }) => history_hidden);
+    const historyActions = (history ? button("Очистить историю", "history", "hide") : "") +
+      (hiddenHistory ? button("Восстановить историю", "history", "show") : "");
     const upcoming = data.lessons.filter(({ at, checkin_open }) => !at && checkin_open);
     const checkin = upcoming.map((lesson) => '<details><summary>' + esc(lesson.title) + ' · ' + esc(title(lesson.course)) +
       '</summary>' + form("checkin", hidden("lesson", lesson.id) +
@@ -303,7 +312,10 @@
         'условия ещё не заданы') + '</li>';
     }).join("");
     studies.innerHTML = box("Чекин", checkin || "<p>Открытых чекинов для твоих курсов нет.</p>") +
-      box("История посещений", history ? "<ul>" + history + "</ul>" : "<p>Посещений пока нет.</p>") +
+      box("История посещений", '<div id="visit-history">' +
+        (history ? "<ul>" + history + "</ul>" : hiddenHistory ? "<p>Список посещений очищен.</p>" : "<p>Посещений пока нет.</p>") +
+        (historyActions ? '<p class="muted">Очистка скрывает записи из этого списка. Баллы и журнал организатора сохраняются.</p>' +
+          '<div class="itam-actions">' + historyActions + '</div>' : '') + '</div>') +
       box("Условия сертификатов", (certificates ? "<ul>" + certificates + "</ul>" : "<p>Сначала запишись на курс.</p>") +
         button("Информация о перезачёте", "credit"));
     deadlines.innerHTML = box("Учебные задания", data.tasks.map((task) => '<details><summary>' + esc(task.title) +
@@ -346,8 +358,17 @@
       $("organizer-content").replaceChildren();
       return;
     }
-    const courses = choice("Курс", "course", allCourses);
+    const courses = choice("Курс", "course", activities.filter(({ kind }) => kind === "course").map(({ id, title }) => [id, title]));
     const fieldDate = (label, name) => input(label, name, 'required type="datetime-local"');
+    const place = input("Аудитория или место", "room", 'required maxlength="120"');
+    const description = textArea("Описание", "description", 2000, true);
+    const newCourse = form("new-activity", hidden("kind", "course") +
+      input("Название курса", "title", 'required maxlength="120"') +
+      input("Расписание курса", "schedule", 'required maxlength="120" placeholder="Например, по средам в 18:00"') +
+      place + description, "Создать курс");
+    const newEvent = form("new-activity", hidden("kind", "event") +
+      input("Название мероприятия", "title", 'required maxlength="120"') +
+      fieldDate("Дата и время мероприятия", "starts") + place + description, "Создать мероприятие");
     const lessons = admin.lessons.map((lesson) => {
       const students = admin.students.filter(({ course }) => lesson.course === course);
       return '<details' + (selectedCodeLesson === lesson.id ? " open" : "") + '><summary>' +
@@ -367,6 +388,8 @@
     $("organizer-content").innerHTML = box("Сводка", '<p>Записей на курсы: ' + admin.students.length +
       ' · Посещений: ' + admin.visits.length + ' · Работ на проверке: ' +
       admin.queue.filter(({ status }) => status === "На проверке").length + '</p>') +
+      box("Каталог", '<details><summary>Новый курс</summary>' + newCourse + '</details>' +
+        '<details><summary>Новое мероприятие</summary>' + newEvent + '</details>') +
       box("Занятия и посещаемость", (lessons || '<p>Занятий пока нет.</p>') +
         form("new-lesson", courses + input("Название занятия", "title", 'required maxlength="120"') +
           fieldDate("Дата и время занятия", "starts"), "Создать занятие") +
@@ -402,6 +425,12 @@
   function nav(id) {
     if (id !== "organizer") stopCode();
     if (id === "team") drawDirectory();
+    if (id === "catalog" || id === "extras") {
+      api("catalog").then(({ activities }) => {
+        mergeCatalog(activities);
+        renderCatalog();
+      }).catch((error) => notice(error.message, true));
+    }
     if (id === "extras" && data.user) $("wrapped-visits").textContent = data.lessons.filter(({ at }) => at).length;
   }
 
@@ -496,6 +525,7 @@
         case "organizer": openPage("organizer"); break;
         case "deadlines": openPage("deadlines"); break;
         case "studies": openPage("courses"); break;
+        case "history": await perform("visit-history", { hidden: value === "hide" }); break;
         case "refresh": await refresh(); break;
         case "credit":
           openPage("services");
