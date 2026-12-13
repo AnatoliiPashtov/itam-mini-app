@@ -23,7 +23,7 @@
   const textArea = (label, name, max, required = false, initial = "") => '<label>' + label +
     '<textarea name="' + name + '" maxlength="' + max + '"' + (required ? " required" : "") + '>' +
     esc(initial) + '</textarea></label>';
-  const signIn = () => '<p>Войди или создай аккаунт, чтобы сохранять данные в общей базе.</p>' + button("Открыть аккаунт", "account");
+  const loading = '<p>Подключаем данные студента…</p>';
   const allCourses = activities.filter(({ kind }) => kind === "course").map(({ id, title }) => [id, title]);
   const directionNames = ["Программирование", "Аналитика", "Дизайн"];
   const statuses = ["На проверке", "Принято", "Требует исправления"];
@@ -39,6 +39,7 @@
   let codeEpoch = 0;
   let statusTimer;
   let loadEpoch = 0;
+  let guestPending;
 
   async function api(action, body) {
     const response = await fetch("/api/" + action, body === undefined ? {} : {
@@ -82,7 +83,6 @@
     $("today-deadline").textContent = first ? date(first.due) + " · " + first.title : "Нет открытых заданий.";
     renderWrapped();
     $("wrapped-visits").textContent = data.lessons?.filter(({ at }) => at).length || 0;
-    $("account-open").textContent = data.user ? "Аккаунт" : "Войти";
     drawAccount();
     drawProfiles();
     drawDirectory();
@@ -94,7 +94,20 @@
 
   async function refresh() {
     const version = ++loadEpoch;
-    const next = await api("state");
+    let next = await api("state");
+    if (!next.user) {
+      if (!guestPending) {
+        const open = async () => {
+          const current = await api("state");
+          if (current.user) return current;
+          await api("guest", {});
+          return api("state");
+        };
+        guestPending = (navigator.locks ? navigator.locks.request("itam-student-session", open) : open())
+          .finally(() => { guestPending = undefined; });
+      }
+      next = await guestPending;
+    }
     if (version === loadEpoch) useState(next);
   }
 
@@ -105,27 +118,25 @@
     return result;
   }
 
-  function mustSignIn() {
-    if (data.user) return true;
-    openPage("account");
-    notice("Сначала войди в аккаунт.", true);
-    return false;
+  async function studentAction(action, values, message) {
+    if (!data.user) await refresh();
+    return perform(action, values, message);
   }
 
   function drawAccount() {
-    $("account-content").innerHTML = data.user
-      ? box(esc(data.user.login), '<p>' + (data.admin ? "Администратор" : "Студент") + '</p><div class="itam-actions">' +
-        (data.admin ? button("Кабинет организатора", "organizer") : "") + button("Выйти", "logout") + "</div>")
-      : box("Вход в «Мой ITAM»", '<form class="itam-form" data-action="auth">' +
+    $("account-content").innerHTML = data.admin
+      ? box(esc(data.user.login), '<div class="itam-actions">' +
+        button("Кабинет организатора", "organizer") + button("Выйти", "logout") + "</div>")
+      : box("Вход организатора", '<form class="itam-form" data-action="auth">' +
         input("Логин", "login", 'required autocomplete="username" minlength="3" maxlength="30"') +
         input("Пароль", "password", 'required type="password" minlength="8" maxlength="128" autocomplete="current-password"') +
-        '<div class="itam-actions"><button value="login">Войти</button><button value="register">Создать аккаунт</button></div></form>');
+        '<button type="submit">Войти в кабинет</button></form>');
   }
 
   function drawProfiles() {
     const mount = $("shared-profiles");
     if (!data.user) {
-      mount.innerHTML = box("Мои анкеты", signIn());
+      mount.innerHTML = box("Мои анкеты", loading);
       return;
     }
     const current = data.profiles.find(({ id }) => id === editProfile);
@@ -187,7 +198,7 @@
   function drawDirectory() {
     const mount = $("shared-team");
     if (!data.user) {
-      mount.innerHTML = box("Анкеты участников", signIn());
+      mount.innerHTML = box("Анкеты участников", loading);
       return;
     }
     const query = mount.querySelector("#shared-search")?.value || "";
@@ -237,7 +248,7 @@
     const mount = $("hackathon-teams");
     mount.hidden = false;
     if (!data.user) {
-      mount.innerHTML = '<h3>Команды хакатона</h3>' + signIn();
+      mount.innerHTML = '<h3>Команды хакатона</h3>' + loading;
       return;
     }
     const entries = data.teams.map((team) => '<details><summary>' + esc(team.title) + ' · участников: ' + team.members +
@@ -255,8 +266,8 @@
     const studies = $("local-studies");
     const deadlines = $("local-deadlines");
     if (!data.user) {
-      studies.innerHTML = box("Учебные результаты", signIn());
-      deadlines.innerHTML = box("Задания", signIn());
+      studies.innerHTML = box("Учебные результаты", loading);
+      deadlines.innerHTML = box("Задания", loading);
       $("study-home").hidden = true;
       return;
     }
@@ -304,7 +315,7 @@
   function drawRanking() {
     const mount = $("community-activities");
     if (!data.user) {
-      mount.innerHTML = box("Сообщество", signIn());
+      mount.innerHTML = box("Сообщество", loading);
       return;
     }
     const score = data.ranking.find((p) => p.id === data.user.id)?.points || 0;
@@ -328,7 +339,10 @@
 
   function drawOrganizer() {
     const admin = data.admin;
-    if (!admin) return;
+    if (!admin) {
+      $("organizer-content").replaceChildren();
+      return;
+    }
     const courses = choice("Курс", "course", allCourses);
     const fieldDate = (label, name) => input(label, name, 'required type="datetime-local"');
     const lessons = admin.lessons.map((lesson) => {
@@ -339,10 +353,10 @@
         (lesson.checkin_open ? button("Показать код и QR", "code", lesson.id) : "") + '</div>' +
         (selectedCodeLesson === lesson.id ? '<div id="admin-code" aria-live="polite"></div>' : "") +
         (students.length ? form("mark", hidden("lesson", lesson.id) +
-          choice("Записанный студент", "student", students.map((student) => [student.id, student.login])), "Отметить вручную") : "") +
+          choice("Записанный студент", "student", students.map((student) => [student.id, student.student])), "Отметить вручную") : "") +
         '</details>';
     }).join("");
-    const queue = admin.queue.map((item) => '<details><summary>' + esc(item.title) + ' · ' + esc(item.login) + ' · ' +
+    const queue = admin.queue.map((item) => '<details><summary>' + esc(item.title) + ' · ' + esc(item.student) + ' · ' +
       esc(item.status) + '</summary><p class="itam-text">' + esc(item.answer) + '</p>' +
       form("review", hidden("task", item.task) + hidden("student", item.user_id) +
         choice("Статус", "status", [item.status, ...statuses.filter((s) => s !== item.status)].map((s) => [s,s])) +
@@ -354,7 +368,7 @@
         form("new-lesson", courses + input("Название занятия", "title", 'required maxlength="120"') +
           fieldDate("Дата и время занятия", "starts"), "Создать занятие") +
         '<details><summary>Журнал посещений</summary><ul>' + admin.visits.map((p) =>
-          '<li>' + esc(p.login) + ' · ' + esc(p.title) + ' · ' + date(p.at) + '</li>').join("") + '</ul></details>') +
+          '<li>' + esc(p.student) + ' · ' + esc(p.title) + ' · ' + date(p.at) + '</li>').join("") + '</ul></details>') +
       box("Задания и проверка", form("new-task", courses + input("Название задания", "title", 'required maxlength="120"') +
         textArea("Инструкция", "instructions", 2000, true) + fieldDate("Дедлайн", "due"), "Создать задание") +
         "<h3>Полученные работы</h3>" + (queue || "<p>Работ пока нет.</p>")) +
@@ -391,13 +405,11 @@
   window.itamLocal = {
     onPage: nav,
     enroll(course) {
-      if (!mustSignIn()) return;
-      perform("enroll", { course }, "Ты записан на курс. Занятия доступны в «Моих курсах».")
+      studentAction("enroll", { course }, "Ты записан на курс. Занятия доступны в «Моих курсах».")
         .catch((error) => notice(error.message, true));
     },
     plan(event, saved) {
-      if (!mustSignIn()) return;
-      perform("plan", { event, saved }, saved ? "Добавлено в планы." : "Убрано из планов.")
+      studentAction("plan", { event, saved }, saved ? "Добавлено в планы." : "Убрано из планов.")
         .catch((error) => notice(error.message, true));
     }
   };
@@ -441,8 +453,8 @@
     if (submitter) submitter.disabled = true;
     try {
       if (action === "auth") {
-        await perform(submitter?.value || "login", values, "Вход выполнен.");
-        openPage(data.admin ? "organizer" : "today");
+        await perform("login", values, "Вход выполнен.");
+        openPage("organizer");
       } else if (action === "import-file") {
         if (values.file.size > 20_000_000) throw new Error("Файл больше 20 МБ.");
         await importProfiles(JSON.parse(await values.file.text()));
@@ -478,7 +490,6 @@
     const value = target.dataset.value;
     try {
       switch (target.dataset.run) {
-        case "account": openPage("account"); break;
         case "organizer": openPage("organizer"); break;
         case "deadlines": openPage("deadlines"); break;
         case "studies": openPage("courses"); break;

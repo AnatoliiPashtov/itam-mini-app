@@ -24,7 +24,9 @@ EVENTS = ("agents", "hackathon")
 DIRECTIONS = ("Программирование", "Аналитика", "Дизайн")
 PERIOD = 20
 COOKIE = "itam_session"
+ADMIN_COOKIE = "itam_organizer"
 SESSION_LIFE = 7 * 86400
+GUEST_LIFE = 365 * 86400
 REVIEW_STATES = ("На проверке", "Принято", "Требует исправления")
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -112,6 +114,19 @@ def add_user(db, login, password, role):
     return {"id": cursor.lastrowid, "login": login, "role": role}
 
 
+def add_guest(db):
+    login = "guest_" + secrets.token_hex(12)
+    cursor = db.execute("INSERT INTO users(login,password,role) VALUES(?,?,'student')", (login, ""))
+    return {"id": cursor.lastrowid, "role": "student"}
+
+
+def new_session(db, user, cookie_name, duration):
+    token = secrets.token_urlsafe(32)
+    db.execute("DELETE FROM logins WHERE expires<=?", (now(),))
+    db.execute("INSERT INTO logins VALUES(?,?,?)", (token_hash(token), user["id"], now() + duration))
+    return cookie_name, token, duration
+
+
 def bootstrap(db, demo=False):
     db.execute("PRAGMA journal_mode = WAL")
     db.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
@@ -120,11 +135,7 @@ def bootstrap(db, demo=False):
         return
     if one(db, "SELECT id FROM users LIMIT 1"):
         raise Invalid("Используй отдельную пустую базу для --demo.")
-    for login, password, role in (
-        ("demo_admin", "ITAM-demo-admin", "admin"), ("demo_student", "ITAM-demo-student", "student"),
-        ("demo_peer", "ITAM-demo-peer", "student"),
-    ):
-        add_user(db, login, password, role)
+    add_user(db, "demo_admin", "ITAM-demo-admin", "admin")
     db.execute("INSERT INTO settings VALUES('seeded','1')")
     db.execute("INSERT INTO lessons(course,title,starts) VALUES('python','Практика по циклам',?)", (now(),))
     db.execute("INSERT INTO tasks(course,title,instructions,due) VALUES('python','Практика по циклам',?,?)",
@@ -355,7 +366,7 @@ def state(db, user):
     if not user:
         return {"user": None}
     uid = user["id"]
-    result = {"user": user}
+    result = {"user": user if user["role"] == "admin" else {"id": uid, "role": "student"}}
     result["profiles"] = rows(db, "SELECT * FROM profiles WHERE owner=? ORDER BY id", uid)
     result["directory"] = rows(db, """SELECT id,name,skills,role,direction,photo,dating,owner
                                   FROM profiles WHERE visible=1 AND owner<>? ORDER BY name,id""", uid)
@@ -386,16 +397,16 @@ def state(db, user):
        (SELECT direction FROM profiles p WHERE p.owner=u.id AND p.visible=1 AND p.direction<>'' ORDER BY id LIMIT 1) direction
        FROM users u WHERE role='student')
        SELECT id,CASE WHEN id=? THEN 'Ты' ELSE 'Участник '||id END AS name,points,direction FROM scored
-       ORDER BY points DESC,id""", uid)
+       WHERE points>0 OR direction IS NOT NULL OR id=? ORDER BY points DESC,id""", uid, uid)
     if user["role"] == "admin":
         result["admin"] = {
             "lessons": rows(db, "SELECT * FROM lessons ORDER BY starts DESC,id"),
             "tasks": rows(db, "SELECT * FROM tasks ORDER BY due,id"),
-            "queue": rows(db, """SELECT s.*,u.login,t.title FROM submissions s JOIN users u ON u.id=s.user_id
+            "queue": rows(db, """SELECT s.*,'Студент №'||s.user_id AS student,t.title FROM submissions s
                                JOIN tasks t ON t.id=s.task ORDER BY submitted DESC"""),
-            "students": rows(db, """SELECT u.id,u.login,e.course FROM enrollments e
-                                    JOIN users u ON u.id=e.user_id ORDER BY u.login"""),
-            "visits": rows(db, """SELECT v.*,u.login,l.title FROM visits v JOIN users u ON u.id=v.user_id
+            "students": rows(db, """SELECT user_id AS id,'Студент №'||user_id AS student,course
+                                    FROM enrollments ORDER BY user_id"""),
+            "visits": rows(db, """SELECT v.*,'Студент №'||v.user_id AS student,l.title FROM visits v
                                   JOIN lessons l ON l.id=v.lesson ORDER BY v.at DESC"""),
         }
     return result
@@ -432,8 +443,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if cookie is not None:
-            duration = SESSION_LIFE if cookie else 0
-            self.send_header("Set-Cookie", f"{COOKIE}={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age={duration}")
+            name, token, duration = cookie
+            self.send_header("Set-Cookie", f"{name}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={duration}")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -441,16 +452,21 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") not in self.server.hosts:
             raise Invalid("Недопустимый адрес сайта.", 403)
 
-    def token(self):
+    def token(self, name):
         cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        return cookie[COOKIE].value if COOKIE in cookie else ""
+        return cookie[name].value if name in cookie else ""
 
-    def session_user(self, db):
-        token = self.token()
+    def session_user(self, db, name=None):
+        if name is None:
+            return self.session_user(db, ADMIN_COOKIE) or self.session_user(db, COOKIE)
+        token = self.token(name)
         if not token:
             return None
-        return one(db, """SELECT u.id,u.login,u.role FROM users u JOIN logins s ON s.user_id=u.id
+        user = one(db, """SELECT u.id,u.login,u.role FROM users u JOIN logins s ON s.user_id=u.id
                           WHERE s.token=? AND s.expires>?""", token_hash(token), now())
+        if name == ADMIN_COOKIE and user and user["role"] != "admin":
+            return None
+        return user
 
     def do_GET(self):
         try:
@@ -490,31 +506,41 @@ class Handler(BaseHTTPRequestHandler):
             with database(self.server.path) as db:
                 db.execute("BEGIN IMMEDIATE")
                 user = self.session_user(db)
-                if action in ("login", "register"):
+                if action == "guest":
+                    if user and user["role"] == "admin":
+                        raise Invalid("Выйди из кабинета организатора для режима студента.", 409)
+                    if not user:
+                        self.limit(action, self.client_address[0], 60, 120)
+                        user = add_guest(db)
+                        cookie = new_session(db, user, COOKIE, GUEST_LIFE)
+                    result = {"id": user["id"], "role": "student"}
+                elif action == "login":
                     login = text(data, "login", 30).lower()
                     password = data.get("password")
                     if not isinstance(password, str) or not 8 <= len(password) <= 128:
                         raise Invalid("Пароль должен содержать 8–128 символов.")
                     self.limit(action, self.client_address[0], 60, 30)
-                    if action == "register":
-                        user = add_user(db, login, password, "student")
-                    else:
-                        account = one(db, "SELECT * FROM users WHERE login=?", login)
-                        salt = account["password"].split(":", 1)[0] if account else "0" * 32
-                        digest = password_hash(password, salt)
-                        if not account or not hmac.compare_digest(digest, account["password"]):
-                            raise Invalid("Неверный логин или пароль.", 401)
-                        user = {key: account[key] for key in ("id", "role", "login")}
-                    cookie = secrets.token_urlsafe(32)
-                    db.execute("DELETE FROM logins WHERE expires<=? OR token=?", (now(), token_hash(self.token())))
-                    db.execute("INSERT INTO logins VALUES(?,?,?)", (token_hash(cookie), user["id"], now() + SESSION_LIFE))
+                    account = one(db, "SELECT * FROM users WHERE login=? AND role='admin'", login)
+                    salt = account["password"].split(":", 1)[0] if account else "0" * 32
+                    digest = password_hash(password, salt)
+                    if not account or not hmac.compare_digest(digest, account["password"]):
+                        raise Invalid("Неверный логин или пароль организатора.", 401)
+                    user = {key: account[key] for key in ("id", "role", "login")}
+                    db.execute("DELETE FROM logins WHERE token=?", (token_hash(self.token(ADMIN_COOKIE)),))
+                    legacy = self.session_user(db, COOKIE)
+                    if legacy and legacy["role"] == "admin":
+                        db.execute("DELETE FROM logins WHERE token=?", (token_hash(self.token(COOKIE)),))
+                    cookie = new_session(db, user, ADMIN_COOKIE, SESSION_LIFE)
                     result = user
                 elif action == "logout":
-                    db.execute("DELETE FROM logins WHERE token=?", (token_hash(self.token()),))
-                    cookie, result = "", {}
+                    if user and user["role"] == "admin":
+                        name = ADMIN_COOKIE if self.session_user(db, ADMIN_COOKIE) else COOKIE
+                        db.execute("DELETE FROM logins WHERE token=?", (token_hash(self.token(name)),))
+                        cookie = (name, "", 0)
+                    result = {}
                 else:
                     if not user:
-                        raise Invalid("Войди в аккаунт.", 401)
+                        raise Invalid("Перезагрузи страницу, чтобы восстановить доступ.", 401)
                     if action in ADMIN_ACTIONS and user["role"] != "admin":
                         raise Invalid("Доступно только администратору.", 403)
                     operation = ADMIN_ACTIONS.get(action) or STUDENT_ACTIONS.get(action)
@@ -547,7 +573,7 @@ def main():
     parser = argparse.ArgumentParser(description="Локальный сервер «Мой ITAM»")
     parser.add_argument("--db", type=Path, default=ROOT / ".local" / "itam.sqlite3")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--demo", action="store_true", help="Добавить тестовые аккаунты в пустую базу")
+    parser.add_argument("--demo", action="store_true", help="Добавить тестового организатора и занятие в пустую базу")
     parser.add_argument("--add-admin", metavar="LOGIN")
     args = parser.parse_args()
     args.db.parent.mkdir(parents=True, exist_ok=True)

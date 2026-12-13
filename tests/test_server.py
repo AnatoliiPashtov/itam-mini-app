@@ -94,6 +94,16 @@ class StudyAndCommunityTests(unittest.TestCase):
         with self.assertRaises(server.Invalid):
             server.save_profile(self.db, self.peer, {"id": first["id"], "name": "Чужая", "direction": ""})
 
+    def test_guest_has_no_password_and_can_save_studies(self):
+        guest = server.add_guest(self.db)
+        another = server.add_guest(self.db)
+        server.enroll(self.db, guest, {"course": "python"})
+        self.assertNotEqual(guest["id"], another["id"])
+        self.assertEqual(self.db.execute("SELECT password FROM users WHERE id=?", (guest["id"],)).fetchone()[0], "")
+        self.assertEqual(server.state(self.db, guest)["user"], guest)
+        self.assertEqual(server.state(self.db, guest)["enrollments"], ["python"])
+        self.assertEqual(server.state(self.db, another)["enrollments"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
