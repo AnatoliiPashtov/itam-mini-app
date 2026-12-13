@@ -119,20 +119,6 @@ def public_session_available(url):
     return state.get("auth_mode") == "telegram" and state.get("user") is None
 
 
-def verify_public(url):
-    if not public_session_available(url):
-        return False
-    with urlopen(url + "/", timeout=10) as response:
-        page = response.read(200_000)
-    if b'data-itam-server="true"' not in page or b"</html>" not in page:
-        return False
-    try:
-        json_request(url + "/api/guest", {}, {"Origin": url})
-    except HTTPError as error:
-        return error.code == 403
-    return False
-
-
 def menu_url(menu):
     return menu.get("web_app", {}).get("url", "").rstrip("/")
 
@@ -142,14 +128,23 @@ def web_menu(url):
 
 
 def confirm_menu(token, url):
+    last_error = None
+
     def set_and_verify():
+        nonlocal last_error
         try:
             telegram(token, "setChatMenuButton", {"menu_button": web_menu(url)})
-            return menu_url(telegram(token, "getChatMenuButton")) == url.rstrip("/")
-        except RuntimeError:
-            return False
+            if menu_url(telegram(token, "getChatMenuButton")) == url.rstrip("/"):
+                return True
+            last_error = "Telegram пока возвращает прежний адрес."
+        except RuntimeError as error:
+            last_error = str(error)
+        return False
 
-    wait_for(set_and_verify, "Telegram не подтвердил адрес меню. Запуск /start остановлен.", timeout=40)
+    try:
+        wait_for(set_and_verify, "Telegram не подтвердил адрес меню. Запуск /start остановлен.", timeout=40)
+    except RuntimeError as error:
+        raise RuntimeError(f"{error} {last_error}") from None
 
 
 def serve_demo(args, token, path, credentials):
@@ -182,9 +177,11 @@ def serve_demo(args, token, path, credentials):
             sys.executable, "-u", str(ROOT / "server.py"), "--port", str(port),
             "--db", str(path), "--public-url", url
         ], ROOT, server_env)
-        wait_for(lambda: verify_public(url), "HTTPS-проверка Telegram-версии не прошла.",
+        print("Проверяю доступность Mini App через HTTPS…", flush=True)
+        wait_for(lambda: public_session_available(url), "Публичный HTTPS-адрес Mini App не отвечает.", timeout=75,
                  error_type=TunnelUnavailable)
 
+        print("Mini App доступно. Сверяю кнопку меню в Telegram…", flush=True)
         previous = telegram(token, "getChatMenuButton")
         if TUNNEL_URL.fullmatch(menu_url(previous)):
             previous = web_menu(STATIC_DEMO)

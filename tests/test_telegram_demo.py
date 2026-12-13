@@ -29,7 +29,7 @@ class TelegramDemoTest(unittest.TestCase):
         with (
             patch.object(telegram_demo, "temporary_port", return_value=8080),
             patch.object(telegram_demo, "start", side_effect=[(tunnel, tunnel_log), (Mock(), None)]) as start,
-            patch.object(telegram_demo, "verify_public", return_value=True),
+            patch.object(telegram_demo, "public_session_available", return_value=True),
             patch.object(telegram_demo, "telegram", return_value={"type": "default"}),
             patch.object(telegram_demo, "confirm_menu", side_effect=RuntimeError("menu mismatch")),
         ):
