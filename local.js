@@ -30,6 +30,12 @@
     contact: "Контакт для проекта", dating: "Знакомство по интересам", join: "Заявка в команду"
   };
   const requestStatus = { pending: "Ожидает ответа", accepted: "Принят", declined: "Отклонён", withdrawn: "Закрыт" };
+  const resetSections = {
+    summary: ["Сводка и записи на курсы", "Удаляет записи студентов на курсы, посещения и сданные работы. Все счётчики сводки обнуляются."],
+    visits: ["Посещаемость", "Удаляет подтверждённые посещения и закрывает открытые чекины. Занятия остаются в расписании."],
+    tasks: ["Задания и сданные работы", "Удаляет задания, ответы студентов, статусы и комментарии."],
+    certificates: ["Условия сертификатов", "Удаляет настроенные требования для всех курсов."]
+  };
   let data = { user: null };
   let editProfile = null;
   let directoryMode = "contact";
@@ -401,7 +407,12 @@
       box("Условия сертификата", '<ul>' + data.goals.map((goal) => '<li>' + esc(title(goal.course)) +
         ' · посещений: ' + goal.visits + ', работ: ' + goal.tasks + '</li>').join("") + '</ul>' +
         form("goal", courses + input("Нужно посещений", "visits", 'required type="number" min="0" max="100"') +
-          input("Нужно принятых работ", "tasks", 'required type="number" min="0" max="100"'), "Сохранить условия"));
+          input("Нужно принятых работ", "tasks", 'required type="number" min="0" max="100"'), "Сохранить условия")) +
+      box("Очистка данных", '<details><summary>Выбрать разделы для очистки</summary>' +
+        '<p>Очистка необратима и влияет на данные студентов. Курсы, мероприятия и анкеты сохраняются.</p>' +
+        form("reset-history", Object.entries(resetSections).map(([name, [label, explanation]]) =>
+          checkbox('<span><strong>' + label + '</strong><br><span class="muted">' + explanation + '</span></span>', name, false)
+        ).join(""), "Очистить выбранное") + '</details>');
   }
 
   function stopCode() {
@@ -487,6 +498,13 @@
       if (action === "auth") {
         await perform("login", values, "Вход выполнен.");
         openPage("organizer");
+      } else if (action === "reset-history") {
+        const sections = Object.keys(resetSections).filter((section) => formData.has(section));
+        if (!sections.length) throw new Error("Выбери хотя бы один раздел.");
+        const changes = sections.map((section) => resetSections[section].join(". ")).join("\n\n");
+        if (!window.confirm(changes + "\n\nОчистить выбранные разделы? Восстановить данные через сайт не получится.")) return;
+        if (sections.includes("summary") || sections.includes("visits")) stopCode();
+        await perform(action, { sections, confirmed: true });
       } else if (action === "import-file") {
         if (values.file.size > 20_000_000) throw new Error("Файл больше 20 МБ.");
         await importProfiles(JSON.parse(await values.file.text()));

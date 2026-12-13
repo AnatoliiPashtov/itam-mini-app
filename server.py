@@ -343,6 +343,27 @@ def set_goal(db, user, data):
                 integer(data, "tasks", 0, 100)))
 
 
+def reset_history(db, user, data):
+    allowed = ("summary", "visits", "tasks", "certificates")
+    selected = data.get("sections")
+    if not isinstance(selected, list) or not selected or any(section not in allowed for section in selected):
+        raise Invalid("Выбери разделы для очистки.")
+    if data.get("confirmed") is not True:
+        raise Invalid("Подтверди очистку выбранных разделов.")
+    if "summary" in selected or "visits" in selected:
+        db.execute("DELETE FROM visits")
+        db.execute("UPDATE lessons SET checkin_open=0 WHERE checkin_open=1")
+    if "summary" in selected or "tasks" in selected:
+        db.execute("DELETE FROM submissions")
+    if "summary" in selected:
+        db.execute("DELETE FROM enrollments")
+    if "tasks" in selected:
+        db.execute("DELETE FROM tasks")
+    if "certificates" in selected:
+        db.execute("DELETE FROM goals")
+    return {"message": "Выбранные разделы очищены."}
+
+
 def create_team(db, user, data):
     event = choice(data, "event", ("hackathon",))
     if one(db, "SELECT 1 FROM teams WHERE event=? AND owner=?", event, user["id"]):
@@ -460,7 +481,7 @@ STUDENT_ACTIONS = {
 ADMIN_ACTIONS = {
     "new-activity": create_activity,
     "new-lesson": add_lesson, "toggle-lesson": toggle_lesson, "code": issue_code, "mark": mark_visit,
-    "new-task": add_task, "review": review, "goal": set_goal,
+    "new-task": add_task, "review": review, "goal": set_goal, "reset-history": reset_history,
 }
 
 

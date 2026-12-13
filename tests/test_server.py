@@ -146,6 +146,50 @@ class StudyAndCommunityTests(unittest.TestCase):
         server.visit_history(self.db, self.student, {"hidden": False})
         self.assertEqual([x["history_hidden"] for x in server.state(self.db, self.student)["lessons"]], [0, 0])
 
+    def test_organizer_reset_is_explicit_and_isolated_by_section(self):
+        server.enroll(self.db, self.student, {"course": "python"})
+        server.add_lesson(self.db, self.admin, {"course": "python", "title": "Урок", "starts": 100})
+        server.toggle_lesson(self.db, self.admin, {"lesson": 1, "open": True})
+        server.mark_visit(self.db, self.admin, {"lesson": 1, "student": self.student["id"]})
+        server.visit_history(self.db, self.student, {"hidden": True})
+        server.add_task(self.db, self.admin, {
+            "course": "python", "title": "Практика", "instructions": "Инструкция", "due": 200,
+        })
+        server.submit(self.db, self.student, {"task": 1, "answer": "Решение"})
+        server.set_goal(self.db, self.admin, {"course": "python", "visits": 1, "tasks": 1})
+        server.create_activity(self.db, self.admin, {
+            "kind": "course", "title": "Курс", "description": "Описание", "schedule": "Среда", "room": "Б-401",
+        })
+        self.profile(self.student, "Моя анкета", "")
+
+        with self.assertRaises(server.Invalid):
+            server.reset_history(self.db, self.admin, {"sections": ["summary"]})
+        with self.assertRaises(server.Invalid):
+            server.reset_history(self.db, self.admin, {"sections": ["visits", "unknown"], "confirmed": True})
+        self.assertEqual(len(server.state(self.db, self.admin)["admin"]["visits"]), 1)
+
+        server.reset_history(self.db, self.admin, {"sections": ["visits"], "confirmed": True})
+        result = server.state(self.db, self.admin)
+        self.assertEqual(result["admin"]["visits"], [])
+        self.assertEqual(result["admin"]["lessons"][0]["checkin_open"], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM hidden_visits").fetchone()[0], 0)
+        self.assertEqual(len(result["admin"]["queue"]), 1)
+
+        server.reset_history(self.db, self.admin, {"sections": ["summary"], "confirmed": True})
+        result = server.state(self.db, self.admin)
+        self.assertEqual(result["admin"]["students"], [])
+        self.assertEqual(result["admin"]["queue"], [])
+        self.assertEqual(len(result["admin"]["tasks"]), 1)
+        self.assertEqual(len(result["goals"]), 1)
+
+        server.reset_history(self.db, self.admin, {"sections": ["tasks", "certificates"], "confirmed": True})
+        result = server.state(self.db, self.admin)
+        self.assertEqual(result["admin"]["tasks"], [])
+        self.assertEqual(result["goals"], [])
+        self.assertEqual(len(result["catalog"]), 1)
+        self.assertEqual(len(result["admin"]["lessons"]), 1)
+        self.assertEqual(len(server.state(self.db, self.student)["profiles"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
