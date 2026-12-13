@@ -106,6 +106,10 @@ def verify_public(url):
     state = json_request(url + "/api/state")
     if state.get("auth_mode") != "telegram" or state.get("user") is not None:
         return False
+    with urlopen(url + "/", timeout=10) as response:
+        page = response.read(200_000)
+    if b'data-itam-server="true"' not in page or b"</html>" not in page:
+        return False
     try:
         json_request(url + "/api/guest", {}, {"Origin": url})
     except HTTPError as error:
@@ -167,6 +171,15 @@ def main():
             "--db", str(path), "--public-url", url
         ], ROOT, server_env)
         wait_for(lambda: verify_public(url), "HTTPS-проверка Telegram-версии не прошла.")
+        polling = None
+        if not args.menu_only:
+            bot_repo = ROOT.parent / "itam-bot-demo"
+            bot_env = dict(os.environ, BOT_TOKEN=token, MINI_APP_URL=url,
+                           PYTHONPATH=str(LOCAL / "telegram-bot-deps"), PYTHONIOENCODING="utf-8")
+            polling, polling_log = start(stack, "telegram-bot", [
+                sys.executable, "-u", "-c",
+                "import asyncio,logging,bot; logging.basicConfig(level=logging.INFO); asyncio.run(bot.main())"
+            ], bot_repo, bot_env)
         previous = telegram(token, "getChatMenuButton")
         if TUNNEL_URL.fullmatch(menu_url(previous)):
             previous = {"type": "web_app", "text": "Открыть Мой ITAM", "web_app": {"url": STATIC_DEMO}}
@@ -193,15 +206,6 @@ def main():
             print(f"{error} Сейчас меню: {current.get('type')}, {urlsplit(menu_url(current)).hostname}.", flush=True)
             print("Продолжаю подключение через /start.", flush=True)
         print(f"Данные организатора: {credentials}", flush=True)
-        polling = None
-        if not args.menu_only:
-            bot_repo = ROOT.parent / "itam-bot-demo"
-            bot_env = dict(os.environ, BOT_TOKEN=token, MINI_APP_URL=url,
-                           PYTHONPATH=str(LOCAL / "telegram-bot-deps"), PYTHONIOENCODING="utf-8")
-            polling, polling_log = start(stack, "telegram-bot", [
-                sys.executable, "-u", "-c",
-                "import asyncio,logging,bot; logging.basicConfig(level=logging.INFO); asyncio.run(bot.main())"
-            ], bot_repo, bot_env)
         while tunnel.poll() is None and origin.poll() is None:
             if polling:
                 if polling.poll() is not None or "TelegramConflictError" in polling_log.read_text(encoding="utf-8", errors="replace"):

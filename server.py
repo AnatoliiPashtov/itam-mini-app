@@ -4,6 +4,7 @@ import base64
 import getpass
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -260,6 +261,25 @@ def create_activity(db, user, data):
 
 def catalog(db):
     return rows(db, "SELECT * FROM catalog_activities ORDER BY rowid")
+
+
+def externalize_public_images(html, assets):
+    from PIL import Image
+
+    def replace(match):
+        prefix, encoded = match.groups()
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as source:
+            picture = source.convert("RGB")
+            bounds = (600, 600) if b"registration-photo" in prefix else (144, 144)
+            picture.thumbnail(bounds, Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            picture.save(output, "WEBP", quality=78)
+        payload = output.getvalue()
+        url = "/media/" + hashlib.sha256(payload).hexdigest()[:20] + ".webp"
+        assets[url] = payload, "image/webp"
+        return prefix + b' loading="lazy" src="' + url.encode("ascii") + b'"'
+
+    return re.sub(rb'(<img\b[^>]*?)\s+src="data:image/[^;"]+;base64,([a-zA-Z0-9+/=]+)"', replace, html)
 
 
 def enroll(db, user, data):
@@ -580,6 +600,8 @@ class Server(ThreadingHTTPServer):
         self.assets = {url: ((ROOT / name).read_bytes(), kind) for url, (name, kind) in STATIC.items()}
         html, kind = self.assets["/"]
         html = html.replace(b'<html lang="ru">', b'<html lang="ru" data-itam-server="true">', 1)
+        if public_url:
+            html = externalize_public_images(html, self.assets)
         for endpoint in ("/", "/index.html"):
             self.assets[endpoint] = html, kind
         self.hosts = {f"{address[0]}:{address[1]}"}
@@ -597,7 +619,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "public, max-age=86400, immutable" if kind == "image/webp" else "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if self.server.public_url:
             self.send_header("Strict-Transport-Security", "max-age=3600")
