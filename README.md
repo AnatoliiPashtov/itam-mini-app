@@ -89,7 +89,7 @@ python -m pip install --target .local\telegram-bot-deps -r ..\itam-bot-demo\requ
 python telegram_demo.py
 ```
 
-Скрипт предложит скрытый ввод токена или прочитает переменную процесса `BOT_TOKEN`. Он проверит HTTPS, сохранит и сверит адрес меню `@itam_team_demo_bot`, а затем запустит обработчик `/start` с этим же адресом. Новый `/start` также сбрасывает отдельную настройку меню для текущего чата. Уже отправленные сообщения хранят свой прежний адрес. При использовании собственного webhook запускай `python telegram_demo.py --menu-only`. Для учебной проверки войди в кабинет организатора данными из `.local/telegram-organizer.txt`.
+Скрипт предложит скрытый ввод токена или прочитает переменную процесса `BOT_TOKEN`. После проверки HTTPS он обновит общее меню `@itam_team_demo_bot` и запустит обработчик `/start` с текущим адресом. Если Telegram не подтвердит общее меню, новый `/start` всё равно пришлёт рабочий адрес и установит его для меню текущего личного чата. Отправь `/start` заново после смены адреса: и старые сообщения, и отдельное меню чата могут хранить прежнюю ссылку. При использовании собственного webhook запускай `python telegram_demo.py --menu-only`. Для учебной проверки войди в кабинет организатора данными из `.local/telegram-organizer.txt`.
 
 Если Cloudflare недоступен, скрипт также поддерживает временный адрес [localhost.run](https://localhost.run/docs/free-tier). В этом режиме проверь [SSH-ключ localhost.run](https://localhost.run/docs/security), сохрани строку ключа в `.local/localhost-run-known-hosts` и передай путь к OpenSSH через `--localhost-run-ssh`.
 

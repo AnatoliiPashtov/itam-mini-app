@@ -142,7 +142,7 @@ def confirm_menu(token, url):
         return False
 
     try:
-        wait_for(set_and_verify, "Telegram не подтвердил адрес меню. Запуск /start остановлен.", timeout=40)
+        wait_for(set_and_verify, "Telegram не подтвердил адрес общего меню.", timeout=15)
     except RuntimeError as error:
         raise RuntimeError(f"{error} {last_error}") from None
 
@@ -195,18 +195,28 @@ def serve_demo(args, token, path, credentials):
                 print("Не удалось вернуть предыдущую кнопку:", error, file=sys.stderr)
 
         stack.callback(restore_menu)
-        confirm_menu(token, url)
+        chat_menu_mode = "1"
+        try:
+            confirm_menu(token, url)
+        except RuntimeError as error:
+            if args.menu_only:
+                raise
+            chat_menu_mode = "web-app"
+            print(f"{error} Кнопку личного чата обновит /start.", flush=True)
         polling = None
         if not args.menu_only:
             bot_repo = ROOT.parent / "itam-bot-demo"
-            bot_env = dict(os.environ, BOT_TOKEN=token, MINI_APP_URL=url + "/", ITAM_SYNC_CHAT_MENU="1",
+            bot_env = dict(os.environ, BOT_TOKEN=token, MINI_APP_URL=url + "/", ITAM_SYNC_CHAT_MENU=chat_menu_mode,
                            PYTHONPATH=str(LOCAL / "telegram-bot-deps"), PYTHONIOENCODING="utf-8")
             polling, polling_log = start(stack, "telegram-bot", [
                 sys.executable, "-u", "-c",
                 "import asyncio,logging,bot; logging.basicConfig(level=logging.INFO); asyncio.run(bot.main())"
             ], bot_repo, bot_env)
 
-        print(f"Кнопка @{EXPECTED_BOT} обновлена: {url}", flush=True)
+        if chat_menu_mode == "web-app":
+            print(f"Отправь /start боту @{EXPECTED_BOT}, чтобы обновить кнопку в чате.", flush=True)
+        else:
+            print(f"Кнопка @{EXPECTED_BOT} обновлена: {url}", flush=True)
         print(f"Данные организатора: {credentials}", flush=True)
         next_check = time.monotonic() + 40
         failures = 0
