@@ -27,6 +27,7 @@ COOKIE = "itam_session"
 ADMIN_COOKIE = "itam_organizer"
 SESSION_LIFE = 7 * 86400
 GUEST_LIFE = 365 * 86400
+SESSION_MODE = "guest-v1"
 REVIEW_STATES = ("На проверке", "Принято", "Требует исправления")
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -427,6 +428,8 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, address, path):
         self.path = path
+        # Serve the front end that belongs to this process until the next restart.
+        self.assets = {url: ((ROOT / name).read_bytes(), kind) for url, (name, kind) in STATIC.items()}
         self.hosts = {f"{address[0]}:{address[1]}"}
         if address[0] == "127.0.0.1":
             self.hosts.add(f"localhost:{address[1]}")
@@ -475,10 +478,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 with database(self.server.path) as db:
                     result = state(db, self.session_user(db))
-                self.reply(result)
-            elif path in STATIC:
-                name, kind = STATIC[path]
-                self.reply((ROOT / name).read_bytes(), kind=kind)
+                self.reply({**result, "session_mode": SESSION_MODE})
+            elif path in self.server.assets:
+                body, kind = self.server.assets[path]
+                self.reply(body, kind=kind)
             else:
                 self.reply({"error": "Страница не найдена."}, 404)
         except Invalid as error:

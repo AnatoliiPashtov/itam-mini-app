@@ -95,6 +95,9 @@
   async function refresh() {
     const version = ++loadEpoch;
     let next = await api("state");
+    if (next.session_mode !== "guest-v1") {
+      throw new Error("Сайт подключён к старой версии сервера. Перезапусти server.py и обнови страницу.");
+    }
     if (!next.user) {
       if (!guestPending) {
         const open = async () => {
@@ -555,5 +558,6 @@
     }
   });
 
+  drawAccount();
   refresh().catch((error) => notice(error.message, true));
 })();
