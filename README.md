@@ -78,4 +78,19 @@ $env:PYTHONPATH = (Resolve-Path .local\deps).Path
 python -m unittest discover -s tests -v
 ```
 
-Сервер слушает только этот компьютер. Телефон не сможет открыть loopback-адрес ПК. Для проверки через настоящий Telegram понадобятся токен и HTTPS-адрес серверной версии.
+## Тестовый запуск в Telegram
+
+Локальный демосервер из начала README остаётся доступен только на этом компьютере. Для Telegram запускается отдельная база `.local/telegram.sqlite3`. Telegram передаёт подписанные данные открытия, которые сервер проверяет. Студент сразу открывает приложение из бота, и его данные доступны с того же Telegram-аккаунта на другом устройстве.
+
+Для временного запуска нужны [официальный Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) в `.local/cloudflared.exe`, зависимости веб-сервера в `.local/deps` и папка бота `../itam-bot-demo`. Установи зависимости бота и запусти:
+
+```powershell
+python -m pip install --target .local\telegram-bot-deps -r ..\itam-bot-demo\requirements.txt
+python telegram_demo.py
+```
+
+Скрипт предложит скрытый ввод токена или прочитает переменную процесса `BOT_TOKEN`. Он проверит HTTPS, обновит кнопку меню `@itam_team_demo_bot` и запустит обработчик `/start`. При использовании собственного webhook запускай `python telegram_demo.py --menu-only`. Для учебной проверки войди в кабинет организатора данными из `.local/telegram-organizer.txt`.
+
+Если Cloudflare недоступен, скрипт также поддерживает временный адрес [localhost.run](https://localhost.run/docs/free-tier). В этом режиме проверь [SSH-ключ localhost.run](https://localhost.run/docs/security), сохрани строку ключа в `.local/localhost-run-known-hosts` и передай путь к OpenSSH через `--localhost-run-ssh`.
+
+Адрес временный и работает, пока скрипт и компьютер запущены. При штатном завершении через `Ctrl+C` кнопка возвращается к прежней настройке. Для постоянного размещения задай HTTPS-адрес через `server.py --public-url`, отдельную базу и переменную `BOT_TOKEN`.

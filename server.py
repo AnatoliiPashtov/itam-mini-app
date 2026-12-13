@@ -5,6 +5,7 @@ import getpass
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -13,7 +14,7 @@ from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import qrcode
 from qrcode.image.svg import SvgPathImage
@@ -28,6 +29,7 @@ ADMIN_COOKIE = "itam_organizer"
 SESSION_LIFE = 7 * 86400
 GUEST_LIFE = 365 * 86400
 SESSION_MODE = "guest-v1"
+TELEGRAM_AUTH_MAX_AGE = 10 * 60
 REVIEW_STATES = ("На проверке", "Принято", "Требует исправления")
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -119,6 +121,41 @@ def add_guest(db):
     login = "guest_" + secrets.token_hex(12)
     cursor = db.execute("INSERT INTO users(login,password,role) VALUES(?,?,'student')", (login, ""))
     return {"id": cursor.lastrowid, "role": "student"}
+
+
+def telegram_identity(init_data, token):
+    invalid = "Не удалось подтвердить сеанс Telegram. Закрой приложение и открой его через меню бота."
+    try:
+        pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True, max_num_fields=40)
+        fields = dict(pairs)
+        if len(pairs) != len(fields):
+            raise ValueError
+        signature = fields.pop("hash")
+        if not re.fullmatch(r"[a-f0-9]{64}", signature):
+            raise ValueError
+        secret = hmac.digest(b"WebAppData", token.encode(), "sha256")
+        signed = "\n".join(f"{key}={value}" for key, value in sorted(fields.items())).encode()
+        if not hmac.compare_digest(signature, hmac.digest(secret, signed, "sha256").hex()):
+            raise ValueError
+        age = now() - int(fields["auth_date"])
+        if not -30 <= age <= TELEGRAM_AUTH_MAX_AGE:
+            raise ValueError
+        user = json.loads(fields["user"])
+        uid = user.get("id") if isinstance(user, dict) else None
+        if type(uid) is not int or not 1 <= uid < 2**52:
+            raise ValueError
+        return uid
+    except (ValueError, KeyError) as error:
+        raise Invalid(invalid, 401) from error
+
+
+def telegram_user(db, telegram_id):
+    existing = one(db, "SELECT user_id AS id FROM telegram_users WHERE telegram_id=?", telegram_id)
+    if existing:
+        return {**existing, "role": "student"}
+    user = add_guest(db)
+    db.execute("INSERT INTO telegram_users VALUES(?,?)", (telegram_id, user["id"]))
+    return user
 
 
 def new_session(db, user, cookie_name, duration):
@@ -535,13 +572,21 @@ ADMIN_ACTIONS = {
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, path):
+    def __init__(self, address, path, public_url=None, telegram_token=None):
         self.path = path
+        self.public_url = public_url
+        self.telegram_token = telegram_token
         # Serve the front end that belongs to this process until the next restart.
         self.assets = {url: ((ROOT / name).read_bytes(), kind) for url, (name, kind) in STATIC.items()}
+        html, kind = self.assets["/"]
+        html = html.replace(b'<html lang="ru">', b'<html lang="ru" data-itam-server="true">', 1)
+        for endpoint in ("/", "/index.html"):
+            self.assets[endpoint] = html, kind
         self.hosts = {f"{address[0]}:{address[1]}"}
         if address[0] == "127.0.0.1":
             self.hosts.add(f"localhost:{address[1]}")
+        if public_url:
+            self.hosts.add(urlsplit(public_url).netloc)
         self.attempts = {}
         super().__init__(address, Handler)
 
@@ -554,15 +599,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if self.server.public_url:
+            self.send_header("Strict-Transport-Security", "max-age=3600")
+            self.send_header("Referrer-Policy", "no-referrer")
         if cookie is not None:
             name, token, duration = cookie
-            self.send_header("Set-Cookie", f"{name}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={duration}")
+            options = "SameSite=None; Secure; Partitioned" if self.server.public_url else "SameSite=Strict"
+            self.send_header("Set-Cookie", f"{name}={token}; HttpOnly; {options}; Path=/; Max-Age={duration}")
         self.end_headers()
         self.wfile.write(payload)
 
     def verify_host(self):
         if self.headers.get("Host") not in self.server.hosts:
             raise Invalid("Недопустимый адрес сайта.", 403)
+        protocol = self.headers.get("X-Forwarded-Proto")
+        if self.server.public_url and protocol and protocol != "https":
+            raise Invalid("Для Telegram нужен HTTPS.", 403)
 
     def token(self, name):
         cookie = SimpleCookie(self.headers.get("Cookie", ""))
@@ -587,7 +639,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 with database(self.server.path) as db:
                     result = state(db, self.session_user(db))
-                self.reply({**result, "session_mode": SESSION_MODE})
+                auth_mode = "telegram" if self.server.public_url else "guest"
+                self.reply({**result, "session_mode": SESSION_MODE, "auth_mode": auth_mode})
             elif path == "/api/catalog":
                 with database(self.server.path) as db:
                     result = catalog(db)
@@ -611,7 +664,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.verify_host()
             origin = self.headers.get("Origin")
-            if origin and origin != f"http://{self.headers.get('Host')}":
+            expected_origin = self.server.public_url or f"http://{self.headers.get('Host')}"
+            if (self.server.public_url or origin) and origin != expected_origin:
                 raise Invalid("Недопустимый источник запроса.", 403)
             if self.headers.get_content_type() != "application/json":
                 raise Invalid("Ожидается JSON.", 415)
@@ -630,6 +684,8 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("BEGIN IMMEDIATE")
                 user = self.session_user(db)
                 if action == "guest":
+                    if self.server.public_url:
+                        raise Invalid("Открой «Мой ITAM» через меню Telegram-бота.", 403)
                     if user and user["role"] == "admin":
                         raise Invalid("Выйди из кабинета организатора для режима студента.", 409)
                     if not user:
@@ -637,7 +693,18 @@ class Handler(BaseHTTPRequestHandler):
                         user = add_guest(db)
                         cookie = new_session(db, user, COOKIE, GUEST_LIFE)
                     result = {"id": user["id"], "role": "student"}
+                elif action == "telegram":
+                    if not self.server.public_url:
+                        raise Invalid("В локальном демо используется браузерный сеанс.", 404)
+                    identity = telegram_identity(text(data, "init_data", 16000), self.server.telegram_token)
+                    user = telegram_user(db, identity)
+                    previous = self.session_user(db, COOKIE)
+                    if not previous or previous["id"] != user["id"]:
+                        cookie = new_session(db, user, COOKIE, GUEST_LIFE)
+                    result = user
                 elif action == "login":
+                    if self.server.public_url and not user:
+                        raise Invalid("Сначала открой приложение в Telegram.", 403)
                     login = text(data, "login", 30).lower()
                     password = data.get("password")
                     if not isinstance(password, str) or not 8 <= len(password) <= 128:
@@ -706,17 +773,30 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--demo", action="store_true", help="Добавить тестового организатора и занятие в пустую базу")
     parser.add_argument("--add-admin", metavar="LOGIN")
+    parser.add_argument("--public-url", help="HTTPS-адрес за доверенным обратным прокси")
     args = parser.parse_args()
+    token = os.environ.get("BOT_TOKEN")
+    if args.public_url:
+        url = urlsplit(args.public_url)
+        if url.scheme != "https" or not url.hostname or url.username or url.path not in ("", "/") or url.query or url.fragment:
+            parser.error("--public-url должен быть HTTPS-адресом без пути.")
+        if args.demo or not token or args.db.resolve() in (
+            (ROOT / ".local" / "demo.sqlite3").resolve(), (ROOT / ".local" / "itam.sqlite3").resolve()
+        ):
+            parser.error("Для Telegram укажи BOT_TOKEN и отдельную базу без --demo.")
+        args.public_url = f"https://{url.netloc}"
     args.db.parent.mkdir(parents=True, exist_ok=True)
     try:
         with database(args.db) as db:
             bootstrap(db, args.demo)
+            if args.public_url and one(db, "SELECT value FROM settings WHERE key='seeded'"):
+                parser.error("Тестовая база с демо-паролем не подходит для Telegram.")
             if args.add_admin:
                 add_user(db, args.add_admin.lower(), getpass.getpass("Пароль администратора: "), "admin")
                 return
     except Invalid as error:
         parser.exit(1, str(error) + "\n")
-    with Server(("127.0.0.1", args.port), args.db) as server:
+    with Server(("127.0.0.1", args.port), args.db, args.public_url, token) as server:
         print(f"Мой ITAM: http://127.0.0.1:{args.port}", flush=True)
         try:
             server.serve_forever()

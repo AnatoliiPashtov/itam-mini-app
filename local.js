@@ -1,5 +1,12 @@
 (() => {
-  if (!["localhost", "127.0.0.1"].includes(location.hostname)) return;
+  const loopback = ["localhost", "127.0.0.1"].includes(location.hostname);
+  if (!document.documentElement.dataset.itamServer && !loopback) return;
+  if (!loopback && location.protocol === "http:") {
+    const secure = new URL(location.href);
+    secure.protocol = "https:";
+    location.replace(secure.href);
+    return;
+  }
   const $ = (id) => document.getElementById(id);
   const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
@@ -116,7 +123,13 @@
         const open = async () => {
           const current = await api("state");
           if (current.user) return current;
-          await api("guest", {});
+          if (current.auth_mode === "telegram") {
+            const initData = window.Telegram?.WebApp?.initData;
+            if (!initData) throw new Error("Открой «Мой ITAM» через меню Telegram-бота.");
+            await api("telegram", { init_data: initData });
+          } else {
+            await api("guest", {});
+          }
           return api("state");
         };
         guestPending = (navigator.locks ? navigator.locks.request("itam-student-session", open) : open())
@@ -709,6 +722,7 @@
     }
   });
 
+  window.Telegram?.WebApp?.ready?.();
   drawAccount();
   refresh().catch((error) => notice(error.message, true));
 })();

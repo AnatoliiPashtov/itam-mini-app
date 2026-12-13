@@ -1,7 +1,9 @@
+import hmac
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 import server
 
@@ -142,6 +144,29 @@ class StudyAndCommunityTests(unittest.TestCase):
         self.assertEqual(server.state(self.db, guest)["user"], guest)
         self.assertEqual(server.state(self.db, guest)["enrollments"], ["python"])
         self.assertEqual(server.state(self.db, another)["enrollments"], [])
+
+    def test_telegram_signed_session_and_device_independent_identity(self):
+        token = "test-token"
+        data = {"auth_date": "1000", "signature": "sample", "user": '{"id":12345}'}
+        secret = hmac.digest(b"WebAppData", token.encode(), "sha256")
+        canonical = "\n".join(f"{key}={value}" for key, value in sorted(data.items())).encode()
+        data["hash"] = hmac.digest(secret, canonical, "sha256").hex()
+        signed = urlencode(data)
+        with patch.object(server, "now", return_value=1010):
+            telegram_id = server.telegram_identity(signed, token)
+            self.assertEqual(telegram_id, 12345)
+            with self.assertRaises(server.Invalid):
+                server.telegram_identity(urlencode({**data, "user": '{"id":54321}'}), token)
+            with self.assertRaises(server.Invalid):
+                server.telegram_identity(signed + "&auth_date=1000", token)
+        with patch.object(server, "now", return_value=1601):
+            with self.assertRaises(server.Invalid):
+                server.telegram_identity(signed, token)
+        first = server.telegram_user(self.db, telegram_id)
+        server.enroll(self.db, first, {"course": "python"})
+        second = server.telegram_user(self.db, telegram_id)
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(server.state(self.db, second)["enrollments"], ["python"])
 
     def test_created_activities_are_usable_from_student_and_organizer_flows(self):
         fields = {"title": "Новая активность", "description": "Описание", "room": "Б-401"}
